@@ -45,7 +45,10 @@ issue_key(Req) ->
                 null -> infinity;
                 N when is_integer(N) -> N
             end,
-        Opts = expiry_opts(maps:get(~"expires_at", Body, null)),
+        Opts = maps:merge(
+            expiry_opts(maps:get(~"expires_at", Body, null)),
+            limit_opts(Body)
+        ),
         case sekisho_keys:issue(Team, UpstreamId, Budget, Opts) of
             {ok, #{id := Id, token := Token}} ->
                 _ = sekisho_audit:write(#{
@@ -78,6 +81,14 @@ do_revoke(Id) ->
             ?LOG_ERROR(#{event => revoke_key_failed, reason => Reason}),
             {status, 500, jh(), j(#{error => ~"internal error"})}
     end.
+
+limit_opts(Body) ->
+    L0 = limit_opt(#{}, rpm_limit, maps:get(~"rpm_limit", Body, null)),
+    limit_opt(L0, tpm_limit, maps:get(~"tpm_limit", Body, null)).
+
+limit_opt(Opts, _Field, null) -> Opts;
+limit_opt(Opts, Field, N) when is_integer(N), N >= 0 -> Opts#{Field => N};
+limit_opt(_Opts, _Field, _Other) -> error(bad_limit).
 
 expiry_opts(null) ->
     #{};

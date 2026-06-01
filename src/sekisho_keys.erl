@@ -46,7 +46,7 @@ issue(Team, UpstreamId, Budget, Opts) when is_binary(Team), is_binary(UpstreamId
         inserted_at => Now,
         updated_at => Now
     },
-    Changes = maybe_expiry(maybe_budget(Base, Budget), Opts),
+    Changes = maybe_limits(maybe_expiry(maybe_budget(Base, Budget), Opts), Opts),
     CS = kura_changeset:cast(?SCHEMA, #{}, Changes, [
         id,
         token_hash,
@@ -57,6 +57,8 @@ issue(Team, UpstreamId, Budget, Opts) when is_binary(Team), is_binary(UpstreamId
         spent_tokens,
         enabled,
         expires_at,
+        rpm_limit,
+        tpm_limit,
         inserted_at,
         updated_at
     ]),
@@ -163,6 +165,13 @@ maybe_expiry(Base, #{expires_at := {{_, _, _}, {_, _, _}} = ExpiresAt}) ->
     Base#{expires_at => ExpiresAt};
 maybe_expiry(Base, _Opts) ->
     Base.
+
+maybe_limits(Base0, Opts) ->
+    Base1 = maybe_limit(Base0, rpm_limit, maps:get(rpm_limit, Opts, undefined)),
+    maybe_limit(Base1, tpm_limit, maps:get(tpm_limit, Opts, undefined)).
+
+maybe_limit(Base, _Field, undefined) -> Base;
+maybe_limit(Base, Field, N) when is_integer(N), N >= 0 -> Base#{Field => N}.
 
 rand_hex(Bytes) ->
     binary:encode_hex(crypto:strong_rand_bytes(Bytes), lowercase).

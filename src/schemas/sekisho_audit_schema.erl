@@ -12,7 +12,7 @@ table() -> ~"sekisho_audit_log".
 fields() ->
     [
         #kura_field{name = id, type = string, primary_key = true, nullable = false},
-        %% request | key_issued | key_revoked | budget_exceeded | upstream_error
+        %% request | key_issued | key_revoked | budget_exceeded | rate_limited | upstream_error
         #kura_field{name = event, type = string, nullable = false},
         #kura_field{name = virtual_key_id, type = string, nullable = true},
         #kura_field{name = team, type = string, nullable = true},

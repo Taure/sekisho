@@ -62,9 +62,10 @@ curl -sX POST "$BASE/admin/upstreams" -H "authorization: Bearer $ADMIN" \
   -d '{"name":"embeddings","format":"openai","base_url":"https://api.openai.com/v1","auth_mode":"api_key","credential":"sk-..."}'
 
 # Mint a virtual key for a team/consumer (the token is returned once).
-# Optional "expires_at" (ISO-8601 UTC) sets a hard expiry.
+# Optional: "expires_at" (ISO-8601 UTC) hard expiry; "rpm_limit"/"tpm_limit"
+# per-minute request/token caps (omit for unlimited).
 curl -sX POST "$BASE/admin/keys" -H "authorization: Bearer $ADMIN" \
-  -d '{"team":"my-app","upstream_id":"<upstream-id>","budget_tokens":2000000,"expires_at":"2026-12-31T23:59:59Z"}'
+  -d '{"team":"my-app","upstream_id":"<upstream-id>","budget_tokens":2000000,"expires_at":"2026-12-31T23:59:59Z","rpm_limit":60,"tpm_limit":200000}'
 
 # Revoke a key (disables it; revoked keys fail verification immediately)
 curl -sX POST "$BASE/admin/keys/<key-id>/revoke" -H "authorization: Bearer $ADMIN"

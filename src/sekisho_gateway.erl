@@ -57,8 +57,26 @@ forward(Lane, Op, Req0) ->
                     }),
                     {status, 429, json_headers(), json(#{error => ~"token budget exceeded"})};
                 false ->
-                    forward_authorized(Lane, Op, Key, Body)
+                    check_rate_limit(Lane, Op, Key, Body)
             end
+    end.
+
+check_rate_limit(Lane, Op, Key, Body) ->
+    KeyId = maps:get(id, Key),
+    Rpm = maps:get(rpm_limit, Key, undefined),
+    Tpm = maps:get(tpm_limit, Key, undefined),
+    case
+        {sekisho_ratelimit:allow_tokens(KeyId, Tpm), sekisho_ratelimit:allow_request(KeyId, Rpm)}
+    of
+        {ok, ok} ->
+            forward_authorized(Lane, Op, Key, Body);
+        _ ->
+            _ = sekisho_audit:write(#{
+                event => ~"rate_limited",
+                virtual_key_id => KeyId,
+                team => maps:get(team, Key)
+            }),
+            {status, 429, json_headers(), json(#{error => ~"rate limit exceeded"})}
     end.
 
 forward_authorized(Lane, Op, Key, Body) ->
@@ -105,6 +123,7 @@ do_request(Format, Op, Key, Model, Url, AuthHeaders, BodyMap) ->
         {ok, {{_, 200, _}, _RespHeaders, RespBody}} ->
             Usage = usage(Format, Op, json:decode(RespBody)),
             _ = sekisho_ledger:record(Key, Model, Usage),
+            _ = sekisho_ratelimit:add_tokens(maps:get(id, Key), total_tokens(Usage)),
             {status, 200, json_headers(), RespBody};
         {ok, {{_, Code, _}, _RespHeaders, RespBody}} ->
             {status, Code, json_headers(), upstream_error_body(Code, RespBody)};
@@ -211,7 +230,11 @@ relay(ReqId, Req, Spec, Acc) ->
 account_stream(#{format := Format, key := Key, model := Model}, Acc) ->
     Usage = stream_usage(Format, Acc),
     _ = sekisho_ledger:record(Key, Model, Usage),
+    _ = sekisho_ratelimit:add_tokens(maps:get(id, Key), total_tokens(Usage)),
     ok.
+
+total_tokens(#{input := In, output := Out, cache_creation := Cc, cache_read := Cr}) ->
+    In + Out + Cc + Cr.
 
 %% Buffered reply built without stream_reply, so Nova's render_response replies.
 error_reply(Req0, Code, Message) ->

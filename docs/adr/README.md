@@ -27,3 +27,4 @@ a merged ADR - supersede it.
 | [0007](0007-key-lifecycle.md) | Key lifecycle: revocation and expiry |
 | [0008](0008-cost-in-currency.md) | Cost in currency |
 | [0009](0009-upstream-retries.md) | Bounded upstream retries with backoff |
+| [0010](0010-rate-limiting.md) | Per-key RPM/TPM rate limiting |

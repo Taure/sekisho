@@ -22,7 +22,9 @@
     expired_key_rejected_by_gateway/1,
     cost_micros_recorded_on_ledger/1,
     retries_then_succeeds_on_5xx/1,
-    retries_exhausted_returns_5xx/1
+    retries_exhausted_returns_5xx/1,
+    rpm_limit_enforced/1,
+    tpm_limit_enforced/1
 ]).
 
 -include_lib("common_test/include/ct.hrl").
@@ -53,7 +55,9 @@ all() ->
         expired_key_rejected_by_gateway,
         cost_micros_recorded_on_ledger,
         retries_then_succeeds_on_5xx,
-        retries_exhausted_returns_5xx
+        retries_exhausted_returns_5xx,
+        rpm_limit_enforced,
+        tpm_limit_enforced
     ].
 
 init_per_suite(Config) ->
@@ -487,6 +491,41 @@ with_retry_config(Cfg, Fun) ->
             undefined -> application:unset_env(sekisho, retry)
         end
     end.
+
+rpm_limit_enforced(Config) ->
+    Base = ?config(stub_base, Config),
+    {ok, UpId} = sekisho_upstreams:create(#{
+        name => ~"rpm",
+        format => ~"anthropic",
+        base_url => Base,
+        auth_mode => ~"api_key",
+        credential => ~"sk-stub"
+    }),
+    {ok, #{token := Token}} = sekisho_keys:issue(~"team-rpm", UpId, infinity, #{rpm_limit => 2}),
+    {C1, _} = post("/anthropic/v1/messages", Token, #{~"model" => ~"claude", ~"messages" => []}),
+    {C2, _} = post("/anthropic/v1/messages", Token, #{~"model" => ~"claude", ~"messages" => []}),
+    {C3, R3} = post("/anthropic/v1/messages", Token, #{~"model" => ~"claude", ~"messages" => []}),
+    ?assertEqual(200, C1),
+    ?assertEqual(200, C2),
+    ?assertEqual(429, C3),
+    ?assertEqual(#{~"error" => ~"rate limit exceeded"}, json:decode(R3)).
+
+tpm_limit_enforced(Config) ->
+    Base = ?config(stub_base, Config),
+    {ok, UpId} = sekisho_upstreams:create(#{
+        name => ~"tpm",
+        format => ~"anthropic",
+        base_url => Base,
+        auth_mode => ~"api_key",
+        credential => ~"sk-stub"
+    }),
+    %% each stub response is 18 tokens; tpm 10 admits the first (window starts at
+    %% 0), then the 18 it spent puts the window over 10, blocking the second
+    {ok, #{token := Token}} = sekisho_keys:issue(~"team-tpm", UpId, infinity, #{tpm_limit => 10}),
+    {C1, _} = post("/anthropic/v1/messages", Token, #{~"model" => ~"claude", ~"messages" => []}),
+    {C2, _} = post("/anthropic/v1/messages", Token, #{~"model" => ~"claude", ~"messages" => []}),
+    ?assertEqual(200, C1),
+    ?assertEqual(429, C2).
 
 %% --- helpers ---
 
