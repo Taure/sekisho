@@ -19,5 +19,9 @@ fields() ->
         #kura_field{name = model, type = string, nullable = true},
         %% JSON detail, guaranteed free of credentials and full key tokens.
         #kura_field{name = detail, type = jsonb, nullable = true},
+        %% Tamper-evident hash chain: entry_hash = sha256(prev_hash || canonical).
+        #kura_field{name = prev_hash, type = string, nullable = false, default = ~""},
+        #kura_field{name = entry_hash, type = string, nullable = false, default = ~""},
+        #kura_field{name = seq, type = bigint, nullable = false, default = 0},
         #kura_field{name = inserted_at, type = utc_datetime, nullable = false}
     ].

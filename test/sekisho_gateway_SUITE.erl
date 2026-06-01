@@ -24,7 +24,10 @@
     retries_then_succeeds_on_5xx/1,
     retries_exhausted_returns_5xx/1,
     rpm_limit_enforced/1,
-    tpm_limit_enforced/1
+    tpm_limit_enforced/1,
+    audit_chain_verifies/1,
+    audit_chain_detects_tamper/1,
+    no_body_bytes_reach_ledger_or_audit/1
 ]).
 
 -include_lib("common_test/include/ct.hrl").
@@ -57,13 +60,26 @@ all() ->
         retries_then_succeeds_on_5xx,
         retries_exhausted_returns_5xx,
         rpm_limit_enforced,
-        tpm_limit_enforced
+        tpm_limit_enforced,
+        audit_chain_verifies,
+        audit_chain_detects_tamper,
+        no_body_bytes_reach_ledger_or_audit
     ].
 
 init_per_suite(Config) ->
     os:putenv("SEKISHO_MASTER_KEY", ?MASTER_KEY),
     {ok, _} = application:ensure_all_started(sekisho),
     {ok, _} = application:ensure_all_started(inets),
+    %% Start each run from a clean ledger/audit so chain verification and the
+    %% no-body scan are deterministic regardless of prior runs.
+    {ok, _} = sekisho_repo:query(
+        ~"TRUNCATE sekisho_audit_log, sekisho_usage_ledger, sekisho_virtual_keys, sekisho_upstreams",
+        []
+    ),
+    %% Reset the audit chain writer so its in-memory head matches the now-empty
+    %% table (genesis), independent of any prior run.
+    ok = supervisor:terminate_child(sekisho_sup, sekisho_audit),
+    {ok, _} = supervisor:restart_child(sekisho_sup, sekisho_audit),
     Holder = spawn(fun() ->
         ets:new(sekisho_stub_state, [named_table, public, set]),
         receive
@@ -526,6 +542,74 @@ tpm_limit_enforced(Config) ->
     {C2, _} = post("/anthropic/v1/messages", Token, #{~"model" => ~"claude", ~"messages" => []}),
     ?assertEqual(200, C1),
     ?assertEqual(429, C2).
+
+audit_chain_verifies(Config) ->
+    Base = ?config(stub_base, Config),
+    os:putenv("SEKISHO_ADMIN_TOKEN", "admin-secret"),
+    {ok, UpId} = sekisho_upstreams:create(#{
+        name => ~"chain",
+        format => ~"anthropic",
+        base_url => Base,
+        auth_mode => ~"api_key",
+        credential => ~"sk-stub"
+    }),
+    {ok, #{token := Token}} = sekisho_keys:issue(~"team-chain", UpId, infinity),
+    [
+        {200, _} = post("/anthropic/v1/messages", Token, #{~"model" => ~"claude", ~"messages" => []})
+     || _ <- lists:seq(1, 3)
+    ],
+    {ok, N} = sekisho_audit:verify(),
+    ?assert(N >= 3),
+    {Code, Resp} = admin_get("/admin/audit/verify", ~"admin-secret"),
+    ?assertEqual(200, Code),
+    ?assertMatch(#{~"valid" := true}, json:decode(Resp)).
+
+audit_chain_detects_tamper(Config) ->
+    Base = ?config(stub_base, Config),
+    {ok, UpId} = sekisho_upstreams:create(#{
+        name => ~"tamper",
+        format => ~"anthropic",
+        base_url => Base,
+        auth_mode => ~"api_key",
+        credential => ~"sk-stub"
+    }),
+    {ok, #{token := Token}} = sekisho_keys:issue(~"team-tamper", UpId, infinity),
+    {200, _} = post("/anthropic/v1/messages", Token, #{~"model" => ~"claude", ~"messages" => []}),
+    {ok, _} = sekisho_audit:verify(),
+    %% mutate a historical entry's content directly in the database, leaving its
+    %% recorded entry_hash untouched - the recomputed hash will no longer match
+    {ok, _} = sekisho_repo:query(
+        ~"UPDATE sekisho_audit_log SET event = 'forged' WHERE seq = (SELECT min(seq) FROM sekisho_audit_log)",
+        []
+    ),
+    ?assertMatch({error, {tampered, _}}, sekisho_audit:verify()).
+
+no_body_bytes_reach_ledger_or_audit(Config) ->
+    Base = ?config(stub_base, Config),
+    {ok, UpId} = sekisho_upstreams:create(#{
+        name => ~"nobody",
+        format => ~"anthropic",
+        base_url => Base,
+        auth_mode => ~"api_key",
+        credential => ~"sk-stub"
+    }),
+    {ok, #{token := Token}} = sekisho_keys:issue(~"team-nobody", UpId, infinity),
+    Marker = ~"SEKISHO-SECRET-PROMPT-MARKER-9f3a2b",
+    {200, RespBody} = post("/anthropic/v1/messages", Token, #{
+        ~"model" => ~"claude",
+        ~"messages" => [#{~"role" => ~"user", ~"content" => Marker}]
+    }),
+    %% the response itself flowed through (passthrough), but no request/response
+    %% body bytes are persisted anywhere
+    ?assert(is_binary(RespBody)),
+    {ok, UsageRows} = sekisho_repo:all(kura_query:from(sekisho_usage_schema)),
+    {ok, AuditRows} = sekisho_repo:all(kura_query:from(sekisho_audit_schema)),
+    ?assertEqual([], [R || R <- UsageRows, contains_marker(R, Marker)]),
+    ?assertEqual([], [R || R <- AuditRows, contains_marker(R, Marker)]).
+
+contains_marker(Row, Marker) ->
+    Flat = iolist_to_binary(io_lib:format("~p", [Row])),
+    binary:match(Flat, Marker) =/= nomatch.
 
 %% --- helpers ---
 

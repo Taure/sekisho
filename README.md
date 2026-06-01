@@ -54,6 +54,7 @@ Read-only reporting (compliance evidence, no secrets ever returned):
 | `GET /admin/keys` | virtual-key metadata (no `token_hash`/`token_salt`) |
 | `GET /admin/usage` | usage ledger; filter by `team`, `virtual_key_id`, `upstream_id`, `model` |
 | `GET /admin/audit` | audit log; filter by `event`, `team`, `virtual_key_id` |
+| `GET /admin/audit/verify` | verify the tamper-evident audit hash chain |
 
 All reads support `?limit=` (1..200, default 50) and `?offset=`, newest first.
 See [ADR 0006](docs/adr/0006-read-api.md).
@@ -68,9 +69,11 @@ retries (429/5xx, see [ADR 0009](docs/adr/0009-upstream-retries.md)), and per-ke
 RPM/TPM rate limiting (see [ADR 0010](docs/adr/0010-rate-limiting.md)) have all
 shipped. Anthropic prompt-cache tokens are accounted in the ledger, budget, and
 cost (see [ADR 0005](docs/adr/0005-prompt-cache-token-accounting.md),
-[ADR 0008](docs/adr/0008-cost-in-currency.md)). Non-2xx upstream bodies pass
-through by default; set `{sekisho, [{mask_upstream_errors, true}]}` to replace
-them with a generic body
+[ADR 0008](docs/adr/0008-cost-in-currency.md)). The audit log is a tamper-evident
+hash chain with a verify endpoint, and no request/response body is ever persisted
+(see [ADR 0011](docs/adr/0011-tamper-evident-audit.md)). Non-2xx upstream bodies
+pass through by default; set `{sekisho, [{mask_upstream_errors, true}]}` to
+replace them with a generic body
 (see [ADR 0004](docs/adr/0004-upstream-error-body-passthrough.md)).
 
 Deferred: cross-format translation, provider fallback, response caching.

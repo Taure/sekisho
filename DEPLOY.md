@@ -84,4 +84,7 @@ never return secrets or bodies (see [ADR 0006](docs/adr/0006-read-api.md)):
 curl -s "$BASE/admin/keys"  -H "authorization: Bearer $ADMIN"
 curl -s "$BASE/admin/usage?team=my-app&limit=100" -H "authorization: Bearer $ADMIN"
 curl -s "$BASE/admin/audit?event=request" -H "authorization: Bearer $ADMIN"
+
+# Verify the tamper-evident audit hash chain
+curl -s "$BASE/admin/audit/verify" -H "authorization: Bearer $ADMIN"
 ```

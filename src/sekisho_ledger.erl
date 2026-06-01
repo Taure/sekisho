@@ -28,24 +28,33 @@ sum of all four - cached tokens are billed tokens.
 record(#{id := KeyId, team := Team, upstream_id := UpstreamId} = Key, Model, Usage) ->
     #{input := In, output := Out, cache_creation := Cc, cache_read := Cr} = Usage,
     CostMicros = sekisho_pricing:cost_micros(Model, Usage),
-    sekisho_repo:transaction(fun() ->
+    Result = sekisho_repo:transaction(fun() ->
         {ok, _} = insert_usage(KeyId, Team, UpstreamId, Model, Usage, CostMicros),
         {ok, _} = bump_spent(Key, In + Out + Cc + Cr),
-        _ = sekisho_audit:write(#{
-            event => ~"request",
-            virtual_key_id => KeyId,
-            team => Team,
-            model => Model,
-            detail => #{
-                input_tokens => In,
-                output_tokens => Out,
-                cache_creation_tokens => Cc,
-                cache_read_tokens => Cr,
-                cost_micros => CostMicros
-            }
-        }),
         ok
-    end).
+    end),
+    %% Audit is written after the accounting commits (and through the serialised
+    %% chain writer, which uses its own connection), so an audit entry only ever
+    %% records committed usage - and the hash chain stays a single total order.
+    case Result of
+        ok ->
+            _ = sekisho_audit:write(#{
+                event => ~"request",
+                virtual_key_id => KeyId,
+                team => Team,
+                model => Model,
+                detail => #{
+                    input_tokens => In,
+                    output_tokens => Out,
+                    cache_creation_tokens => Cc,
+                    cache_read_tokens => Cr,
+                    cost_micros => CostMicros
+                }
+            }),
+            ok;
+        Other ->
+            Other
+    end.
 
 insert_usage(KeyId, Team, UpstreamId, Model, Usage, CostMicros) ->
     #{input := In, output := Out, cache_creation := Cc, cache_read := Cr} = Usage,

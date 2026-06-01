@@ -40,6 +40,9 @@ routes(_Environment) ->
                 }},
                 {"/admin/audit", fun sekisho_admin_read_controller:list_audit/1, #{
                     methods => [get]
+                }},
+                {"/admin/audit/verify", fun sekisho_admin_read_controller:verify_audit/1, #{
+                    methods => [get]
                 }}
             ]
         }

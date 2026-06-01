@@ -18,7 +18,7 @@ key, or any request/response body - those are never persisted.
 
 -include_lib("kernel/include/logger.hrl").
 
--export([list_keys/1, list_usage/1, list_audit/1]).
+-export([list_keys/1, list_usage/1, list_audit/1, verify_audit/1]).
 
 -define(KEY_SCHEMA, sekisho_virtual_key_schema).
 -define(USAGE_SCHEMA, sekisho_usage_schema).
@@ -35,6 +35,20 @@ list_usage(Req) ->
     with_admin(Req, fun() ->
         Filters = filters(Req, [team, virtual_key_id, upstream_id, model]),
         list(?USAGE_SCHEMA, Filters, Req, fun row_view/1)
+    end).
+
+verify_audit(Req) ->
+    with_admin(Req, fun() ->
+        case sekisho_audit:verify() of
+            {ok, Count} ->
+                {status, 200, jh(), j(#{valid => true, entries => Count})};
+            {error, {tampered, Seq}} ->
+                ?LOG_ERROR(#{event => audit_chain_tampered, seq => Seq}),
+                {status, 200, jh(), j(#{valid => false, tampered_at_seq => Seq})};
+            {error, Reason} ->
+                ?LOG_ERROR(#{event => audit_verify_failed, reason => Reason}),
+                {status, 500, jh(), j(#{error => ~"internal error"})}
+        end
     end).
 
 list_audit(Req) ->
