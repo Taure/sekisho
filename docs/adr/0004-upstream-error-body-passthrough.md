@@ -11,7 +11,7 @@ Accepted. Builds on [ADR 0001](0001-gateway-security-model.md). Resolves #6.
 On a non-2xx upstream response, the gateway returns the provider's body verbatim
 - in both lanes:
 
-- buffered (`sekisho_gateway:do_request/7`): `{status, Code, json_headers(), RespBody}`
+- buffered (the non-streaming forward): `{status, Code, json_headers(), RespBody}`
 - streaming (`await_first/5` -> `passthrough_reply/3`): the provider status + body
   as a normal buffered reply (httpc does not stream non-2xx).
 

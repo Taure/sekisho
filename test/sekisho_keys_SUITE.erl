@@ -5,7 +5,10 @@
     issue_and_verify/1,
     verify_unknown_fails/1,
     issue_unlimited_budget/1,
-    verify_known_id_malformed_secret/1
+    verify_known_id_malformed_secret/1,
+    revoke_disables_key/1,
+    expired_key_rejected/1,
+    future_expiry_verifies/1
 ]).
 
 -include_lib("common_test/include/ct.hrl").
@@ -16,7 +19,10 @@ all() ->
         issue_and_verify,
         verify_unknown_fails,
         issue_unlimited_budget,
-        verify_known_id_malformed_secret
+        verify_known_id_malformed_secret,
+        revoke_disables_key,
+        expired_key_rejected,
+        future_expiry_verifies
     ].
 
 init_per_suite(Config) ->
@@ -52,3 +58,22 @@ verify_known_id_malformed_secret(_Config) ->
     {ok, #{id := Id}} = sekisho_keys:issue(~"team-c", ~"up-1", 1000),
     Token = <<"sk-sekisho-", Id/binary, "-zz">>,
     ?assertEqual({error, invalid}, sekisho_keys:verify(Token)).
+
+revoke_disables_key(_Config) ->
+    {ok, #{id := Id, token := Token}} = sekisho_keys:issue(~"team-r", ~"up-1", 1000),
+    {ok, _} = sekisho_keys:verify(Token),
+    ok = sekisho_keys:revoke(Id),
+    ?assertEqual({error, disabled}, sekisho_keys:verify(Token)),
+    %% revoke is idempotent
+    ?assertEqual(ok, sekisho_keys:revoke(Id)).
+
+expired_key_rejected(_Config) ->
+    Past = {{2000, 1, 1}, {0, 0, 0}},
+    {ok, #{token := Token}} = sekisho_keys:issue(~"team-x", ~"up-1", 1000, #{expires_at => Past}),
+    ?assertEqual({error, expired}, sekisho_keys:verify(Token)).
+
+future_expiry_verifies(_Config) ->
+    Future = {{2099, 1, 1}, {0, 0, 0}},
+    {ok, #{token := Token}} = sekisho_keys:issue(~"team-f", ~"up-1", 1000, #{expires_at => Future}),
+    {ok, _} = sekisho_keys:verify(Token),
+    ok.

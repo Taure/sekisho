@@ -25,6 +25,23 @@ docker run -p 8080:8080 \
 
 The schema is created at boot (`kura_migrator:migrate/1`). Check `GET /health`.
 
+Non-2xx upstream bodies pass through to the client by default. To mask them with
+a generic body (status preserved), set `{sekisho, [{mask_upstream_errors, true}]}`
+in the release config.
+
+To record per-request cost, set a per-model price table (micros per one million
+tokens) in the release config; unpriced models record at cost 0 and are logged
+(see [ADR 0008](docs/adr/0008-cost-in-currency.md)):
+
+```erlang
+{sekisho, [
+  {pricing, #{
+    ~"claude-sonnet-4" => #{input => 3000000, output => 15000000,
+                            cache_creation => 3750000, cache_read => 300000}
+  }}
+]}
+```
+
 ## Configure providers + keys
 
 Upstreams (your real provider credentials, encrypted) and virtual keys are
@@ -39,15 +56,35 @@ ADMIN=$SEKISHO_ADMIN_TOKEN
 curl -sX POST "$BASE/admin/upstreams" -H "authorization: Bearer $ADMIN" \
   -d '{"name":"anthropic","format":"anthropic","base_url":"https://api.anthropic.com","auth_mode":"api_key","credential":"sk-ant-..."}'
 
-# An OpenAI-format embeddings upstream (OpenAI / Voyage / Gemini OpenAI-compat)
+# An OpenAI-format embeddings upstream (OpenAI / Voyage / Gemini OpenAI-compat).
+# base_url is the API root; sekisho appends /chat/completions and /embeddings.
 curl -sX POST "$BASE/admin/upstreams" -H "authorization: Bearer $ADMIN" \
-  -d '{"name":"embeddings","format":"openai","base_url":"https://api.openai.com","auth_mode":"api_key","credential":"sk-..."}'
+  -d '{"name":"embeddings","format":"openai","base_url":"https://api.openai.com/v1","auth_mode":"api_key","credential":"sk-..."}'
 
-# Mint a virtual key for a team/consumer (the token is returned once)
+# Mint a virtual key for a team/consumer (the token is returned once).
+# Optional: "expires_at" (ISO-8601 UTC) hard expiry; "rpm_limit"/"tpm_limit"
+# per-minute request/token caps (omit for unlimited).
 curl -sX POST "$BASE/admin/keys" -H "authorization: Bearer $ADMIN" \
-  -d '{"team":"my-app","upstream_id":"<upstream-id>","budget_tokens":2000000}'
+  -d '{"team":"my-app","upstream_id":"<upstream-id>","budget_tokens":2000000,"expires_at":"2026-12-31T23:59:59Z","rpm_limit":60,"tpm_limit":200000}'
+
+# Revoke a key (disables it; revoked keys fail verification immediately)
+curl -sX POST "$BASE/admin/keys/<key-id>/revoke" -H "authorization: Bearer $ADMIN"
 ```
 
 Consumers then call `POST /anthropic/v1/messages`, `POST /openai/v1/chat/completions`,
 or `POST /openai/v1/embeddings` with the virtual key as `authorization: Bearer ...`
 or `x-api-key: ...`.
+
+## Reporting (compliance evidence)
+
+The read endpoints expose keys, usage, and audit over the same admin token. They
+never return secrets or bodies (see [ADR 0006](docs/adr/0006-read-api.md)):
+
+```bash
+curl -s "$BASE/admin/keys"  -H "authorization: Bearer $ADMIN"
+curl -s "$BASE/admin/usage?team=my-app&limit=100" -H "authorization: Bearer $ADMIN"
+curl -s "$BASE/admin/audit?event=request" -H "authorization: Bearer $ADMIN"
+
+# Verify the tamper-evident audit hash chain
+curl -s "$BASE/admin/audit/verify" -H "authorization: Bearer $ADMIN"
+```

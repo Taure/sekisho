@@ -1,0 +1,60 @@
+-module(sekisho_pricing_tests).
+-include_lib("eunit/include/eunit.hrl").
+
+usage(In, Out, Cc, Cr) ->
+    #{input => In, output => Out, cache_creation => Cc, cache_read => Cr}.
+
+with_pricing(Table, Fun) ->
+    Prev = application:get_env(sekisho, pricing),
+    application:set_env(sekisho, pricing, Table),
+    try
+        Fun()
+    after
+        case Prev of
+            {ok, V} -> application:set_env(sekisho, pricing, V);
+            undefined -> application:unset_env(sekisho, pricing)
+        end
+    end.
+
+unpriced_model_is_zero_test() ->
+    with_pricing(#{}, fun() ->
+        ?assertEqual(0, sekisho_pricing:cost_micros(~"anything", usage(100, 50, 0, 0)))
+    end).
+
+per_model_cost_test() ->
+    Table = #{
+        ~"claude" => #{
+            input => 3_000_000, output => 15_000_000, cache_creation => 0, cache_read => 0
+        }
+    },
+    with_pricing(Table, fun() ->
+        %% 1M input @ 3_000_000 micros/M = 3_000_000; 1M output @ 15_000_000 = 15_000_000
+        ?assertEqual(
+            18_000_000, sekisho_pricing:cost_micros(~"claude", usage(1_000_000, 1_000_000, 0, 0))
+        )
+    end).
+
+cache_tokens_priced_test() ->
+    Table = #{
+        ~"claude" => #{
+            input => 3_000_000,
+            output => 15_000_000,
+            cache_creation => 3_750_000,
+            cache_read => 300_000
+        }
+    },
+    with_pricing(Table, fun() ->
+        %% input 1000 -> 3000; output 500 -> 7500; cc 1000 -> 3750; cr 10000 -> 3000
+        ?assertEqual(
+            3000 + 7500 + 3750 + 3000,
+            sekisho_pricing:cost_micros(~"claude", usage(1000, 500, 1000, 10000))
+        )
+    end).
+
+default_fallback_test() ->
+    Table = #{default => #{input => 1_000_000, output => 0, cache_creation => 0, cache_read => 0}},
+    with_pricing(Table, fun() ->
+        ?assertEqual(
+            2_000_000, sekisho_pricing:cost_micros(~"unknown", usage(2_000_000, 0, 0, 0))
+        )
+    end).

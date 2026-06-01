@@ -25,7 +25,7 @@ This mirrors the `gakudan_liveboard_sse` pattern (see novaframework/nova#387).
 -export([forward/2, forward/3, register/0, handle_stream/3]).
 %% Pure helpers, exported for unit tests.
 -export([key_from_headers/1, target_url/6, rewrite_body/4, usage/3, stream_usage/2]).
--export([upstream_error_body/2]).
+-export([upstream_error_body/2, retryable/1]).
 
 -define(TIMEOUT, 120_000).
 -define(VERTEX_ANTHROPIC_VERSION, ~"vertex-2023-10-16").
@@ -57,8 +57,26 @@ forward(Lane, Op, Req0) ->
                     }),
                     {status, 429, json_headers(), json(#{error => ~"token budget exceeded"})};
                 false ->
-                    forward_authorized(Lane, Op, Key, Body)
+                    check_rate_limit(Lane, Op, Key, Body)
             end
+    end.
+
+check_rate_limit(Lane, Op, Key, Body) ->
+    KeyId = maps:get(id, Key),
+    Rpm = maps:get(rpm_limit, Key, undefined),
+    Tpm = maps:get(tpm_limit, Key, undefined),
+    case
+        {sekisho_ratelimit:allow_tokens(KeyId, Tpm), sekisho_ratelimit:allow_request(KeyId, Rpm)}
+    of
+        {ok, ok} ->
+            forward_authorized(Lane, Op, Key, Body);
+        _ ->
+            _ = sekisho_audit:write(#{
+                event => ~"rate_limited",
+                virtual_key_id => KeyId,
+                team => maps:get(team, Key)
+            }),
+            {status, 429, json_headers(), json(#{error => ~"rate limit exceeded"})}
     end.
 
 forward_authorized(Lane, Op, Key, Body) ->
@@ -101,10 +119,11 @@ do_request(Format, Op, Key, Model, Url, AuthHeaders, BodyMap) ->
         iolist_to_binary(json:encode(BodyMap))
     },
     HttpOpts = [{timeout, ?TIMEOUT}, {ssl, sekisho_http:ssl_opts()}],
-    case httpc:request(post, Request, HttpOpts, [{body_format, binary}]) of
+    case request_with_retries(Request, HttpOpts, 1) of
         {ok, {{_, 200, _}, _RespHeaders, RespBody}} ->
-            {In, Out} = usage(Format, Op, json:decode(RespBody)),
-            _ = sekisho_ledger:record(Key, Model, In, Out),
+            Usage = usage(Format, Op, json:decode(RespBody)),
+            _ = sekisho_ledger:record(Key, Model, Usage),
+            _ = sekisho_ratelimit:add_tokens(maps:get(id, Key), total_tokens(Usage)),
             {status, 200, json_headers(), RespBody};
         {ok, {{_, Code, _}, _RespHeaders, RespBody}} ->
             {status, Code, json_headers(), upstream_error_body(Code, RespBody)};
@@ -112,6 +131,39 @@ do_request(Format, Op, Key, Model, Url, AuthHeaders, BodyMap) ->
             ?LOG_ERROR(#{event => upstream_request_failed, reason => Reason}),
             {status, 502, json_headers(), json(#{error => ~"upstream error"})}
     end.
+
+%% Bounded retry on transport errors and retryable statuses (429, 5xx) with
+%% exponential backoff + jitter. The forward is an idempotent re-send of the same
+%% buffered request, so a retry cannot duplicate a side effect the client sees -
+%% usage is accounted only on the final 200. Streaming is never retried (a partial
+%% stream may already have reached the client).
+request_with_retries(Request, HttpOpts, Attempt) ->
+    Result = httpc:request(post, Request, HttpOpts, [{body_format, binary}]),
+    case {retryable(Result), Attempt >= max_attempts()} of
+        {true, false} ->
+            backoff(Attempt),
+            request_with_retries(Request, HttpOpts, Attempt + 1);
+        {_, _} ->
+            Result
+    end.
+
+retryable({error, _}) -> true;
+retryable({ok, {{_, 429, _}, _, _}}) -> true;
+retryable({ok, {{_, Code, _}, _, _}}) when Code >= 500, Code =< 599 -> true;
+retryable(_) -> false.
+
+backoff(Attempt) ->
+    #{base_delay_ms := Base, max_delay_ms := Max} = retry_config(),
+    Capped = min(Max, Base * (1 bsl (Attempt - 1))),
+    Jitter = rand:uniform(Base),
+    timer:sleep(Capped + Jitter).
+
+max_attempts() ->
+    maps:get(max_attempts, retry_config()).
+
+retry_config() ->
+    Defaults = #{max_attempts => 3, base_delay_ms => 200, max_delay_ms => 2000},
+    maps:merge(Defaults, application:get_env(sekisho, retry, #{})).
 
 %% --- streaming forward (true SSE passthrough) ---
 
@@ -176,9 +228,13 @@ relay(ReqId, Req, Spec, Acc) ->
     end.
 
 account_stream(#{format := Format, key := Key, model := Model}, Acc) ->
-    {In, Out} = stream_usage(Format, Acc),
-    _ = sekisho_ledger:record(Key, Model, In, Out),
+    Usage = stream_usage(Format, Acc),
+    _ = sekisho_ledger:record(Key, Model, Usage),
+    _ = sekisho_ratelimit:add_tokens(maps:get(id, Key), total_tokens(Usage)),
     ok.
+
+total_tokens(#{input := In, output := Out, cache_creation := Cc, cache_read := Cr}) ->
+    In + Out + Cc + Cr.
 
 %% Buffered reply built without stream_reply, so Nova's render_response replies.
 error_reply(Req0, Code, Message) ->
@@ -245,32 +301,49 @@ rewrite_body(_Format, _AuthMode, Body, _Stream) ->
 %% --- usage extraction ---
 
 -doc """
-Pull `{input, output}` tokens from a decoded (non-stream) provider response.
-Embeddings responses carry only `prompt_tokens` (no completion), so output is 0.
+Pull a usage map from a decoded (non-stream) provider response. The map carries
+`input`, `output`, and the two Anthropic prompt-cache counters
+(`cache_creation`, `cache_read`); cache counters are 0 for providers that do not
+report them. Embeddings responses carry only `prompt_tokens` (no completion), so
+output is 0.
 """.
--spec usage(binary(), chat | embeddings, map()) -> {non_neg_integer(), non_neg_integer()}.
-usage(~"anthropic", chat, #{~"usage" := #{~"input_tokens" := In, ~"output_tokens" := Out}}) ->
-    {In, Out};
+-spec usage(binary(), chat | embeddings, map()) -> sekisho_ledger:usage().
+usage(~"anthropic", chat, #{~"usage" := #{~"input_tokens" := In, ~"output_tokens" := Out} = U}) ->
+    #{
+        input => In,
+        output => Out,
+        cache_creation => maps:get(~"cache_creation_input_tokens", U, 0),
+        cache_read => maps:get(~"cache_read_input_tokens", U, 0)
+    };
 usage(~"openai", chat, #{~"usage" := #{~"prompt_tokens" := In, ~"completion_tokens" := Out}}) ->
-    {In, Out};
+    usage_map(In, Out);
 usage(~"openai", embeddings, #{~"usage" := #{~"prompt_tokens" := In}}) ->
-    {In, 0};
+    usage_map(In, 0);
 usage(_Format, _Op, _Other) ->
-    {0, 0}.
+    usage_map(0, 0).
+
+usage_map(In, Out) ->
+    #{input => In, output => Out, cache_creation => 0, cache_read => 0}.
 
 -doc """
-Pull `{input, output}` tokens from an accumulated SSE stream body. OpenAI puts
-both in the final usage chunk; Anthropic splits them across `message_start`
-(input) and the last `message_delta` (output).
+Pull a usage map from an accumulated SSE stream body. OpenAI puts the counters in
+the final usage chunk; Anthropic splits them across `message_start` (input and
+prompt-cache counters) and the last `message_delta` (output).
 """.
--spec stream_usage(binary(), binary()) -> {non_neg_integer(), non_neg_integer()}.
+-spec stream_usage(binary(), binary()) -> sekisho_ledger:usage().
 stream_usage(~"openai", Body) ->
     usage(~"openai", chat, last_with_usage(sse_objects(Body), #{}));
 stream_usage(~"anthropic", Body) ->
     Objects = sse_objects(Body),
-    {anthropic_input(Objects), anthropic_output(Objects, 0)};
+    {In, Cc, Cr} = anthropic_input(Objects),
+    #{
+        input => In,
+        output => anthropic_output(Objects, 0),
+        cache_creation => Cc,
+        cache_read => Cr
+    };
 stream_usage(_Format, _Body) ->
-    {0, 0}.
+    usage_map(0, 0).
 
 sse_objects(Body) ->
     [decode_data(L) || L <- binary:split(Body, ~"\n", [global]), is_data_line(L)].
@@ -289,9 +362,12 @@ last_with_usage([], Acc) -> Acc;
 last_with_usage([#{~"usage" := U} = Obj | Rest], _Acc) when is_map(U) -> last_with_usage(Rest, Obj);
 last_with_usage([_ | Rest], Acc) -> last_with_usage(Rest, Acc).
 
-anthropic_input([#{~"message" := #{~"usage" := #{~"input_tokens" := N}}} | _]) -> N;
-anthropic_input([_ | Rest]) -> anthropic_input(Rest);
-anthropic_input([]) -> 0.
+anthropic_input([#{~"message" := #{~"usage" := #{~"input_tokens" := N} = U}} | _]) ->
+    {N, maps:get(~"cache_creation_input_tokens", U, 0), maps:get(~"cache_read_input_tokens", U, 0)};
+anthropic_input([_ | Rest]) ->
+    anthropic_input(Rest);
+anthropic_input([]) ->
+    {0, 0, 0}.
 
 anthropic_output([#{~"usage" := #{~"output_tokens" := M}} | Rest], _Acc) ->
     anthropic_output(Rest, M);

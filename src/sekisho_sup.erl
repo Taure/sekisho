@@ -12,6 +12,14 @@ init([]) ->
         #{
             id => sekisho_token_cache,
             start => {sekisho_token_cache, start_link, []}
+        },
+        #{
+            id => sekisho_ratelimit,
+            start => {sekisho_ratelimit, start_link, []}
+        },
+        #{
+            id => sekisho_audit,
+            start => {sekisho_audit, start_link, []}
         }
     ],
     {ok, {#{strategy => one_for_one}, Children}}.

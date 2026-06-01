@@ -8,7 +8,7 @@ back).
 
 -include_lib("kernel/include/logger.hrl").
 
--export([create_upstream/1, issue_key/1]).
+-export([create_upstream/1, issue_key/1, revoke_key/1]).
 
 create_upstream(Req) ->
     with_admin(Req, fun(Body) ->
@@ -45,8 +45,15 @@ issue_key(Req) ->
                 null -> infinity;
                 N when is_integer(N) -> N
             end,
-        case sekisho_keys:issue(Team, UpstreamId, Budget) of
+        Opts = maps:merge(
+            expiry_opts(maps:get(~"expires_at", Body, null)),
+            limit_opts(Body)
+        ),
+        case sekisho_keys:issue(Team, UpstreamId, Budget, Opts) of
             {ok, #{id := Id, token := Token}} ->
+                _ = sekisho_audit:write(#{
+                    event => ~"key_issued", virtual_key_id => Id, team => Team
+                }),
                 {status, 201, jh(), j(#{id => Id, token => Token})};
             {error, Reason} ->
                 ?LOG_ERROR(#{event => issue_key_failed, reason => Reason}),
@@ -54,8 +61,59 @@ issue_key(Req) ->
         end
     end).
 
+revoke_key(Req) ->
+    case sekisho_admin_auth:authorised(Req) of
+        true ->
+            case maps:get(~"id", maps:get(bindings, Req, #{}), undefined) of
+                Id when is_binary(Id), byte_size(Id) > 0 -> do_revoke(Id);
+                _ -> {status, 400, jh(), j(#{error => ~"bad request"})}
+            end;
+        false ->
+            {status, 401, jh(), j(#{error => ~"unauthorized"})}
+    end.
+
+do_revoke(Id) ->
+    case sekisho_keys:revoke(Id) of
+        ok ->
+            _ = sekisho_audit:write(#{event => ~"key_revoked", virtual_key_id => Id}),
+            {status, 200, jh(), j(#{id => Id, enabled => false})};
+        {error, Reason} ->
+            ?LOG_ERROR(#{event => revoke_key_failed, reason => Reason}),
+            {status, 500, jh(), j(#{error => ~"internal error"})}
+    end.
+
+limit_opts(Body) ->
+    L0 = limit_opt(#{}, rpm_limit, maps:get(~"rpm_limit", Body, null)),
+    limit_opt(L0, tpm_limit, maps:get(~"tpm_limit", Body, null)).
+
+limit_opt(Opts, _Field, null) -> Opts;
+limit_opt(Opts, Field, N) when is_integer(N), N >= 0 -> Opts#{Field => N};
+limit_opt(_Opts, _Field, _Other) -> error(bad_limit).
+
+expiry_opts(null) ->
+    #{};
+expiry_opts(Bin) when is_binary(Bin) ->
+    case parse_iso8601(Bin) of
+        {ok, Dt} -> #{expires_at => Dt};
+        error -> error(bad_expires_at)
+    end.
+
+parse_iso8601(Bin) ->
+    try
+        <<Y:4/binary, "-", Mo:2/binary, "-", D:2/binary, "T", H:2/binary, ":", Mi:2/binary, ":",
+            S:2/binary, _/binary>> = Bin,
+        {ok, {
+            {bin_int(Y), bin_int(Mo), bin_int(D)},
+            {bin_int(H), bin_int(Mi), bin_int(S)}
+        }}
+    catch
+        _:_ -> error
+    end.
+
+bin_int(B) -> binary_to_integer(B).
+
 with_admin(Req0, Fun) ->
-    case admin_authorised(Req0) of
+    case sekisho_admin_auth:authorised(Req0) of
         true ->
             {ok, Body, _Req1} = cowboy_req:read_body(Req0),
             try
@@ -66,21 +124,6 @@ with_admin(Req0, Fun) ->
         false ->
             {status, 401, jh(), j(#{error => ~"unauthorized"})}
     end.
-
-admin_authorised(Req) ->
-    Expected = list_to_binary(os:getenv("SEKISHO_ADMIN_TOKEN", "")),
-    case cowboy_req:header(~"authorization", Req) of
-        <<"Bearer ", Token/binary>> when byte_size(Expected) > 0 -> constant_eq(Token, Expected);
-        _ -> false
-    end.
-
-constant_eq(A, B) when is_binary(A), is_binary(B), byte_size(A) =:= byte_size(B) ->
-    ceq(A, B, 0);
-constant_eq(_, _) ->
-    false.
-
-ceq(<<>>, <<>>, Acc) -> Acc =:= 0;
-ceq(<<X, A/binary>>, <<Y, B/binary>>, Acc) -> ceq(A, B, Acc bor (X bxor Y)).
 
 jh() -> #{~"content-type" => ~"application/json"}.
 j(Map) -> iolist_to_binary(json:encode(Map)).

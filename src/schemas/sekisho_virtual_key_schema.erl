@@ -21,6 +21,11 @@ fields() ->
         #kura_field{name = budget_tokens, type = bigint, nullable = true},
         #kura_field{name = spent_tokens, type = bigint, nullable = false, default = 0},
         #kura_field{name = enabled, type = boolean, nullable = false, default = true},
+        %% null = never expires
+        #kura_field{name = expires_at, type = utc_datetime, nullable = true},
+        %% per-minute request / token caps; null = unlimited
+        #kura_field{name = rpm_limit, type = integer, nullable = true},
+        #kura_field{name = tpm_limit, type = integer, nullable = true},
         #kura_field{name = inserted_at, type = utc_datetime, nullable = false},
         #kura_field{name = updated_at, type = utc_datetime, nullable = false}
     ].
