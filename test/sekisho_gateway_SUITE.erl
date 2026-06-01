@@ -3,6 +3,7 @@
 -export([all/0, init_per_suite/1, end_per_suite/1]).
 -export([
     anthropic_lane_proxies_and_accounts/1,
+    anthropic_cache_tokens_accounted/1,
     openai_lane_proxies/1,
     openai_embeddings_proxies_and_accounts/1,
     budget_enforced/1,
@@ -24,6 +25,7 @@
 all() ->
     [
         anthropic_lane_proxies_and_accounts,
+        anthropic_cache_tokens_accounted,
         openai_lane_proxies,
         openai_embeddings_proxies_and_accounts,
         budget_enforced,
@@ -71,6 +73,29 @@ anthropic_lane_proxies_and_accounts(Config) ->
     ?assertEqual(7, maps:get(output_tokens, Row)),
     {ok, Key} = sekisho_upstreams_get_key(KeyId),
     ?assertEqual(18, maps:get(spent_tokens, Key)).
+
+anthropic_cache_tokens_accounted(Config) ->
+    Base = ?config(stub_base, Config),
+    {ok, UpId} = sekisho_upstreams:create(#{
+        name => ~"stub-anthropic-cache",
+        format => ~"anthropic",
+        base_url => Base,
+        auth_mode => ~"api_key",
+        credential => ~"sk-stub"
+    }),
+    {ok, #{id := KeyId, token := Token}} = sekisho_keys:issue(~"team-c", UpId, infinity),
+    {Code, _} = post("/anthropic/v1/messages", Token, #{
+        ~"model" => ~"claude", ~"messages" => [], ~"sekisho_test_cache" => true
+    }),
+    ?assertEqual(200, Code),
+    [Row] = ledger_rows(KeyId),
+    ?assertEqual(11, maps:get(input_tokens, Row)),
+    ?assertEqual(7, maps:get(output_tokens, Row)),
+    ?assertEqual(30, maps:get(cache_creation_tokens, Row)),
+    ?assertEqual(120, maps:get(cache_read_tokens, Row)),
+    {ok, Key} = sekisho_upstreams_get_key(KeyId),
+    %% budget charged all four counters: 11 + 7 + 30 + 120
+    ?assertEqual(168, maps:get(spent_tokens, Key)).
 
 openai_lane_proxies(Config) ->
     Base = ?config(stub_base, Config),

@@ -9,7 +9,7 @@ init(Req0, State) ->
     Req =
         case is_stream(Body) of
             true -> stream_sse(Path, Req1);
-            false -> json_reply(Path, Req1)
+            false -> json_reply(Path, Body, Req1)
         end,
     {ok, Req, State}.
 
@@ -21,20 +21,33 @@ is_stream(Body) ->
         _:_ -> false
     end.
 
-json_reply(~"/v1/messages", Req) ->
+json_reply(~"/v1/messages", Body, Req) ->
     Resp =
-        ~"{\"id\":\"msg_1\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"}],\"usage\":{\"input_tokens\":11,\"output_tokens\":7}}",
+        case wants_cache(Body) of
+            true ->
+                ~"{\"id\":\"msg_1\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"}],\"usage\":{\"input_tokens\":11,\"output_tokens\":7,\"cache_creation_input_tokens\":30,\"cache_read_input_tokens\":120}}";
+            false ->
+                ~"{\"id\":\"msg_1\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"}],\"usage\":{\"input_tokens\":11,\"output_tokens\":7}}"
+        end,
     cowboy_req:reply(200, json_ct(), Resp, Req);
-json_reply(~"/chat/completions", Req) ->
+json_reply(~"/chat/completions", _Body, Req) ->
     Resp =
         ~"{\"id\":\"chatcmpl_1\",\"choices\":[],\"usage\":{\"prompt_tokens\":13,\"completion_tokens\":5}}",
     cowboy_req:reply(200, json_ct(), Resp, Req);
-json_reply(~"/embeddings", Req) ->
+json_reply(~"/embeddings", _Body, Req) ->
     Resp =
         ~"{\"object\":\"list\",\"data\":[{\"object\":\"embedding\",\"index\":0,\"embedding\":[0.1,0.2,0.3]}],\"usage\":{\"prompt_tokens\":9,\"total_tokens\":9}}",
     cowboy_req:reply(200, json_ct(), Resp, Req);
-json_reply(_Path, Req) ->
+json_reply(_Path, _Body, Req) ->
     cowboy_req:reply(200, json_ct(), ~"{}", Req).
+
+wants_cache(Body) ->
+    try json:decode(Body) of
+        #{~"sekisho_test_cache" := true} -> true;
+        _ -> false
+    catch
+        _:_ -> false
+    end.
 
 stream_sse(Path, Req0) ->
     Req = cowboy_req:stream_reply(200, #{~"content-type" => ~"text/event-stream"}, Req0),

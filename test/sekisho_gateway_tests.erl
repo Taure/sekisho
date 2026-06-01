@@ -82,15 +82,28 @@ rewrite_noop_test() ->
 
 usage_anthropic_test() ->
     ?assertEqual(
-        {11, 7},
+        #{input => 11, output => 7, cache_creation => 0, cache_read => 0},
         sekisho_gateway:usage(~"anthropic", chat, #{
             ~"usage" => #{~"input_tokens" => 11, ~"output_tokens" => 7}
         })
     ).
 
+usage_anthropic_cached_test() ->
+    ?assertEqual(
+        #{input => 11, output => 7, cache_creation => 30, cache_read => 120},
+        sekisho_gateway:usage(~"anthropic", chat, #{
+            ~"usage" => #{
+                ~"input_tokens" => 11,
+                ~"output_tokens" => 7,
+                ~"cache_creation_input_tokens" => 30,
+                ~"cache_read_input_tokens" => 120
+            }
+        })
+    ).
+
 usage_openai_test() ->
     ?assertEqual(
-        {13, 5},
+        #{input => 13, output => 5, cache_creation => 0, cache_read => 0},
         sekisho_gateway:usage(~"openai", chat, #{
             ~"usage" => #{~"prompt_tokens" => 13, ~"completion_tokens" => 5}
         })
@@ -99,14 +112,25 @@ usage_openai_test() ->
 usage_openai_embeddings_test() ->
     %% embeddings carry only prompt_tokens; output is 0
     ?assertEqual(
-        {9, 0},
+        #{input => 9, output => 0, cache_creation => 0, cache_read => 0},
         sekisho_gateway:usage(~"openai", embeddings, #{
             ~"usage" => #{~"prompt_tokens" => 9, ~"total_tokens" => 9}
         })
     ).
 
 usage_missing_test() ->
-    ?assertEqual({0, 0}, sekisho_gateway:usage(~"anthropic", chat, #{~"content" => []})).
+    ?assertEqual(
+        #{input => 0, output => 0, cache_creation => 0, cache_read => 0},
+        sekisho_gateway:usage(~"anthropic", chat, #{~"content" => []})
+    ).
+
+stream_usage_anthropic_cached_test() ->
+    Body =
+        ~"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":11,\"cache_creation_input_tokens\":30,\"cache_read_input_tokens\":120,\"output_tokens\":1}}}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":7}}\n\n",
+    ?assertEqual(
+        #{input => 11, output => 7, cache_creation => 30, cache_read => 120},
+        sekisho_gateway:stream_usage(~"anthropic", Body)
+    ).
 
 %% --- upstream_error_body (ADR 0004) ---
 

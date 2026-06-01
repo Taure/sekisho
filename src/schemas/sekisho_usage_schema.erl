@@ -18,5 +18,7 @@ fields() ->
         #kura_field{name = model, type = string, nullable = false},
         #kura_field{name = input_tokens, type = bigint, nullable = false, default = 0},
         #kura_field{name = output_tokens, type = bigint, nullable = false, default = 0},
+        #kura_field{name = cache_creation_tokens, type = bigint, nullable = false, default = 0},
+        #kura_field{name = cache_read_tokens, type = bigint, nullable = false, default = 0},
         #kura_field{name = inserted_at, type = utc_datetime, nullable = false}
     ].
