@@ -25,3 +25,4 @@ a merged ADR - supersede it.
 | [0005](0005-prompt-cache-token-accounting.md) | Prompt-cache token accounting |
 | [0006](0006-read-api.md) | Admin read API |
 | [0007](0007-key-lifecycle.md) | Key lifecycle: revocation and expiry |
+| [0008](0008-cost-in-currency.md) | Cost in currency |

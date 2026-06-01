@@ -27,8 +27,9 @@ sum of all four - cached tokens are billed tokens.
 -spec record(map(), binary(), usage()) -> ok | {error, term()}.
 record(#{id := KeyId, team := Team, upstream_id := UpstreamId} = Key, Model, Usage) ->
     #{input := In, output := Out, cache_creation := Cc, cache_read := Cr} = Usage,
+    CostMicros = sekisho_pricing:cost_micros(Model, Usage),
     sekisho_repo:transaction(fun() ->
-        {ok, _} = insert_usage(KeyId, Team, UpstreamId, Model, Usage),
+        {ok, _} = insert_usage(KeyId, Team, UpstreamId, Model, Usage, CostMicros),
         {ok, _} = bump_spent(Key, In + Out + Cc + Cr),
         _ = sekisho_audit:write(#{
             event => ~"request",
@@ -39,13 +40,14 @@ record(#{id := KeyId, team := Team, upstream_id := UpstreamId} = Key, Model, Usa
                 input_tokens => In,
                 output_tokens => Out,
                 cache_creation_tokens => Cc,
-                cache_read_tokens => Cr
+                cache_read_tokens => Cr,
+                cost_micros => CostMicros
             }
         }),
         ok
     end).
 
-insert_usage(KeyId, Team, UpstreamId, Model, Usage) ->
+insert_usage(KeyId, Team, UpstreamId, Model, Usage, CostMicros) ->
     #{input := In, output := Out, cache_creation := Cc, cache_read := Cr} = Usage,
     Changes = #{
         id => binary:encode_hex(crypto:strong_rand_bytes(16), lowercase),
@@ -57,6 +59,7 @@ insert_usage(KeyId, Team, UpstreamId, Model, Usage) ->
         output_tokens => Out,
         cache_creation_tokens => Cc,
         cache_read_tokens => Cr,
+        cost_micros => CostMicros,
         inserted_at => calendar:universal_time()
     },
     CS = kura_changeset:cast(?USAGE, #{}, Changes, [
@@ -69,6 +72,7 @@ insert_usage(KeyId, Team, UpstreamId, Model, Usage) ->
         output_tokens,
         cache_creation_tokens,
         cache_read_tokens,
+        cost_micros,
         inserted_at
     ]),
     sekisho_repo:insert(CS).

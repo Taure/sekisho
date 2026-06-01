@@ -29,6 +29,19 @@ Non-2xx upstream bodies pass through to the client by default. To mask them with
 a generic body (status preserved), set `{sekisho, [{mask_upstream_errors, true}]}`
 in the release config.
 
+To record per-request cost, set a per-model price table (micros per one million
+tokens) in the release config; unpriced models record at cost 0 and are logged
+(see [ADR 0008](docs/adr/0008-cost-in-currency.md)):
+
+```erlang
+{sekisho, [
+  {pricing, #{
+    ~"claude-sonnet-4" => #{input => 3000000, output => 15000000,
+                            cache_creation => 3750000, cache_read => 300000}
+  }}
+]}
+```
+
 ## Configure providers + keys
 
 Upstreams (your real provider credentials, encrypted) and virtual keys are

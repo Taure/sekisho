@@ -19,7 +19,8 @@
     read_api_lists_usage_filtered/1,
     read_api_lists_audit/1,
     revoke_endpoint_disables_key/1,
-    expired_key_rejected_by_gateway/1
+    expired_key_rejected_by_gateway/1,
+    cost_micros_recorded_on_ledger/1
 ]).
 
 -include_lib("common_test/include/ct.hrl").
@@ -47,7 +48,8 @@ all() ->
         read_api_lists_usage_filtered,
         read_api_lists_audit,
         revoke_endpoint_disables_key,
-        expired_key_rejected_by_gateway
+        expired_key_rejected_by_gateway,
+        cost_micros_recorded_on_ledger
     ].
 
 init_per_suite(Config) ->
@@ -385,6 +387,36 @@ expired_key_rejected_by_gateway(Config) ->
     #{~"token" := Token} = json:decode(R2),
     {Code, _} = post("/anthropic/v1/messages", Token, #{~"model" => ~"claude", ~"messages" => []}),
     ?assertEqual(401, Code).
+
+cost_micros_recorded_on_ledger(Config) ->
+    Base = ?config(stub_base, Config),
+    Prev = application:get_env(sekisho, pricing),
+    application:set_env(sekisho, pricing, #{
+        ~"claude" => #{
+            input => 3_000_000, output => 15_000_000, cache_creation => 0, cache_read => 0
+        }
+    }),
+    try
+        {ok, UpId} = sekisho_upstreams:create(#{
+            name => ~"cost",
+            format => ~"anthropic",
+            base_url => Base,
+            auth_mode => ~"api_key",
+            credential => ~"sk-stub"
+        }),
+        {ok, #{id := KeyId, token := Token}} = sekisho_keys:issue(~"team-cost", UpId, infinity),
+        {200, _} = post("/anthropic/v1/messages", Token, #{
+            ~"model" => ~"claude", ~"messages" => []
+        }),
+        [Row] = ledger_rows(KeyId),
+        %% input 11 @ 3_000_000/M = 33; output 7 @ 15_000_000/M = 105
+        ?assertEqual(33 + 105, maps:get(cost_micros, Row))
+    after
+        case Prev of
+            {ok, V} -> application:set_env(sekisho, pricing, V);
+            undefined -> application:unset_env(sekisho, pricing)
+        end
+    end.
 
 %% --- helpers ---
 

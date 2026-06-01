@@ -20,5 +20,7 @@ fields() ->
         #kura_field{name = output_tokens, type = bigint, nullable = false, default = 0},
         #kura_field{name = cache_creation_tokens, type = bigint, nullable = false, default = 0},
         #kura_field{name = cache_read_tokens, type = bigint, nullable = false, default = 0},
+        %% Computed cost in micros (millionths of a currency unit) at request time.
+        #kura_field{name = cost_micros, type = bigint, nullable = false, default = 0},
         #kura_field{name = inserted_at, type = utc_datetime, nullable = false}
     ].
