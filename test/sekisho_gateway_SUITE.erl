@@ -13,7 +13,11 @@
     upstream_error_is_generic/1,
     atomic_budget_under_concurrency/1,
     anthropic_stream_proxies_and_accounts/1,
-    openai_stream_proxies_and_accounts/1
+    openai_stream_proxies_and_accounts/1,
+    read_api_requires_admin/1,
+    read_api_lists_keys_without_secrets/1,
+    read_api_lists_usage_filtered/1,
+    read_api_lists_audit/1
 ]).
 
 -include_lib("common_test/include/ct.hrl").
@@ -35,7 +39,11 @@ all() ->
         upstream_error_is_generic,
         atomic_budget_under_concurrency,
         anthropic_stream_proxies_and_accounts,
-        openai_stream_proxies_and_accounts
+        openai_stream_proxies_and_accounts,
+        read_api_requires_admin,
+        read_api_lists_keys_without_secrets,
+        read_api_lists_usage_filtered,
+        read_api_lists_audit
     ].
 
 init_per_suite(Config) ->
@@ -265,7 +273,84 @@ openai_stream_proxies_and_accounts(Config) ->
     ?assertEqual(13, maps:get(input_tokens, Row)),
     ?assertEqual(5, maps:get(output_tokens, Row)).
 
+read_api_requires_admin(_Config) ->
+    os:putenv("SEKISHO_ADMIN_TOKEN", "admin-secret"),
+    {C1, _} = admin_get("/admin/keys", ~"wrong"),
+    ?assertEqual(401, C1),
+    {C2, _} = admin_get("/admin/usage", ~"wrong"),
+    ?assertEqual(401, C2),
+    {C3, _} = admin_get("/admin/audit", ~"wrong"),
+    ?assertEqual(401, C3).
+
+read_api_lists_keys_without_secrets(Config) ->
+    Base = ?config(stub_base, Config),
+    os:putenv("SEKISHO_ADMIN_TOKEN", "admin-secret"),
+    {ok, UpId} = sekisho_upstreams:create(#{
+        name => ~"read-keys",
+        format => ~"anthropic",
+        base_url => Base,
+        auth_mode => ~"api_key",
+        credential => ~"sk-stub"
+    }),
+    {ok, #{id := KeyId}} = sekisho_keys:issue(~"team-read", UpId, 1000),
+    {Code, Resp} = admin_get("/admin/keys?limit=200", ~"admin-secret"),
+    ?assertEqual(200, Code),
+    #{~"data" := Rows} = json:decode(Resp),
+    [Row] = [R || R <- Rows, maps:get(~"id", R) =:= KeyId],
+    ?assertEqual(~"team-read", maps:get(~"team", Row)),
+    ?assertEqual(1000, maps:get(~"budget_tokens", Row)),
+    %% no secret material is ever returned
+    ?assertNot(maps:is_key(~"token_hash", Row)),
+    ?assertNot(maps:is_key(~"token_salt", Row)).
+
+read_api_lists_usage_filtered(Config) ->
+    Base = ?config(stub_base, Config),
+    os:putenv("SEKISHO_ADMIN_TOKEN", "admin-secret"),
+    {ok, UpId} = sekisho_upstreams:create(#{
+        name => ~"read-usage",
+        format => ~"anthropic",
+        base_url => Base,
+        auth_mode => ~"api_key",
+        credential => ~"sk-stub"
+    }),
+    {ok, #{id := KeyId, token := Token}} = sekisho_keys:issue(~"team-usage", UpId, infinity),
+    {200, _} = post("/anthropic/v1/messages", Token, #{~"model" => ~"claude", ~"messages" => []}),
+    {Code, Resp} = admin_get(
+        "/admin/usage?virtual_key_id=" ++ binary_to_list(KeyId), ~"admin-secret"
+    ),
+    ?assertEqual(200, Code),
+    #{~"data" := [Row | _]} = json:decode(Resp),
+    ?assertEqual(KeyId, maps:get(~"virtual_key_id", Row)),
+    ?assertEqual(11, maps:get(~"input_tokens", Row)),
+    ?assertEqual(7, maps:get(~"output_tokens", Row)),
+    ?assert(is_binary(maps:get(~"inserted_at", Row))).
+
+read_api_lists_audit(Config) ->
+    Base = ?config(stub_base, Config),
+    os:putenv("SEKISHO_ADMIN_TOKEN", "admin-secret"),
+    {ok, UpId} = sekisho_upstreams:create(#{
+        name => ~"read-audit",
+        format => ~"anthropic",
+        base_url => Base,
+        auth_mode => ~"api_key",
+        credential => ~"sk-stub"
+    }),
+    {ok, #{token := Token}} = sekisho_keys:issue(~"team-audit", UpId, infinity),
+    {200, _} = post("/anthropic/v1/messages", Token, #{~"model" => ~"claude", ~"messages" => []}),
+    {Code, Resp} = admin_get("/admin/audit?event=request&team=team-audit", ~"admin-secret"),
+    ?assertEqual(200, Code),
+    #{~"data" := [Row | _]} = json:decode(Resp),
+    ?assertEqual(~"request", maps:get(~"event", Row)),
+    ?assertEqual(~"team-audit", maps:get(~"team", Row)).
+
 %% --- helpers ---
+
+admin_get(Path, Token) ->
+    Url = "http://127.0.0.1:8080" ++ Path,
+    Headers = [{"authorization", "Bearer " ++ binary_to_list(Token)}],
+    {ok, {{_, Code, _}, _H, Resp}} =
+        httpc:request(get, {Url, Headers}, [], [{body_format, binary}]),
+    {Code, Resp}.
 
 post_stream(Path, Token, BodyMap) ->
     Url = "http://127.0.0.1:8080" ++ Path,

@@ -55,7 +55,7 @@ issue_key(Req) ->
     end).
 
 with_admin(Req0, Fun) ->
-    case admin_authorised(Req0) of
+    case sekisho_admin_auth:authorised(Req0) of
         true ->
             {ok, Body, _Req1} = cowboy_req:read_body(Req0),
             try
@@ -66,21 +66,6 @@ with_admin(Req0, Fun) ->
         false ->
             {status, 401, jh(), j(#{error => ~"unauthorized"})}
     end.
-
-admin_authorised(Req) ->
-    Expected = list_to_binary(os:getenv("SEKISHO_ADMIN_TOKEN", "")),
-    case cowboy_req:header(~"authorization", Req) of
-        <<"Bearer ", Token/binary>> when byte_size(Expected) > 0 -> constant_eq(Token, Expected);
-        _ -> false
-    end.
-
-constant_eq(A, B) when is_binary(A), is_binary(B), byte_size(A) =:= byte_size(B) ->
-    ceq(A, B, 0);
-constant_eq(_, _) ->
-    false.
-
-ceq(<<>>, <<>>, Acc) -> Acc =:= 0;
-ceq(<<X, A/binary>>, <<Y, B/binary>>, Acc) -> ceq(A, B, Acc bor (X bxor Y)).
 
 jh() -> #{~"content-type" => ~"application/json"}.
 j(Map) -> iolist_to_binary(json:encode(Map)).

@@ -23,3 +23,4 @@ a merged ADR - supersede it.
 | [0003](0003-openai-embeddings-lane.md) | OpenAI embeddings lane |
 | [0004](0004-upstream-error-body-passthrough.md) | Pass through upstream error bodies, with an opt-in mask |
 | [0005](0005-prompt-cache-token-accounting.md) | Prompt-cache token accounting |
+| [0006](0006-read-api.md) | Admin read API |
