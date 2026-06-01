@@ -24,3 +24,16 @@ hash_varies_by_salt_test() ->
         sekisho_keys:hash_secret(crypto:strong_rand_bytes(16), Secret),
         sekisho_keys:hash_secret(crypto:strong_rand_bytes(16), Secret)
     ).
+
+decode_hex_rejects_non_hex_test() ->
+    ?assertEqual(error, sekisho_keys:decode_hex(~"zz")),
+    ?assertEqual(error, sekisho_keys:decode_hex(~"abc")),
+    ?assertEqual({ok, <<222, 173, 190, 239>>}, sekisho_keys:decode_hex(~"deadbeef")).
+
+%% A malformed (non-hex) secret must return {error, invalid} (401), never crash
+%% the request (500). The malformed secret is rejected before any database
+%% lookup, so the result is identical whether or not the key id exists - this
+%% closes the 500-vs-401 real-id oracle.
+verify_rejects_non_hex_secret_test() ->
+    ?assertEqual({error, invalid}, sekisho_keys:verify(~"sk-sekisho-deadbeef-zz")),
+    ?assertEqual({error, invalid}, sekisho_keys:verify(~"sk-sekisho-deadbeef-abc")).

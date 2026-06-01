@@ -1,13 +1,23 @@
 -module(sekisho_keys_SUITE).
 
 -export([all/0, init_per_suite/1, end_per_suite/1]).
--export([issue_and_verify/1, verify_unknown_fails/1, issue_unlimited_budget/1]).
+-export([
+    issue_and_verify/1,
+    verify_unknown_fails/1,
+    issue_unlimited_budget/1,
+    verify_known_id_malformed_secret/1
+]).
 
 -include_lib("common_test/include/ct.hrl").
 -include_lib("stdlib/include/assert.hrl").
 
 all() ->
-    [issue_and_verify, verify_unknown_fails, issue_unlimited_budget].
+    [
+        issue_and_verify,
+        verify_unknown_fails,
+        issue_unlimited_budget,
+        verify_known_id_malformed_secret
+    ].
 
 init_per_suite(Config) ->
     case application:ensure_all_started(sekisho) of
@@ -34,3 +44,11 @@ issue_unlimited_budget(_Config) ->
     {ok, #{token := Token}} = sekisho_keys:issue(~"team-b", ~"up-1", infinity),
     {ok, _} = sekisho_keys:verify(Token),
     ok.
+
+%% A real, existing key id with a malformed (non-hex) secret must return
+%% {error, invalid} (401), never crash the request (500). The 500-vs-401
+%% difference would otherwise be a real-id oracle.
+verify_known_id_malformed_secret(_Config) ->
+    {ok, #{id := Id}} = sekisho_keys:issue(~"team-c", ~"up-1", 1000),
+    Token = <<"sk-sekisho-", Id/binary, "-zz">>,
+    ?assertEqual({error, invalid}, sekisho_keys:verify(Token)).
