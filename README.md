@@ -43,6 +43,10 @@ provider's response unchanged.
 All admin endpoints require a bearer token matching `SEKISHO_ADMIN_TOKEN`
 (constant-time compared). See [DEPLOY.md](DEPLOY.md) for write examples.
 
+Keys can be issued with an optional ISO-8601 `expires_at` and revoked with
+`POST /admin/keys/:id/revoke`; revoked or expired keys fail verification with a
+generic `401` (see [ADR 0007](docs/adr/0007-key-lifecycle.md)).
+
 Read-only reporting (compliance evidence, no secrets ever returned):
 
 | Endpoint | Returns |
@@ -59,8 +63,8 @@ See [ADR 0006](docs/adr/0006-read-api.md).
 v0.1. See [docs/adr/0001-gateway-security-model.md](docs/adr/0001-gateway-security-model.md)
 for the architecture and threat model. SSE streaming passthrough (with usage
 accounting), an OpenAI embeddings lane (`POST /openai/v1/embeddings`), and an
-admin read API have all shipped. Anthropic prompt-cache tokens are accounted in
-the ledger and budget (see
+admin read API, and key revocation/expiry have all shipped. Anthropic
+prompt-cache tokens are accounted in the ledger and budget (see
 [ADR 0005](docs/adr/0005-prompt-cache-token-accounting.md)). Non-2xx upstream
 bodies pass through by default; set `{sekisho, [{mask_upstream_errors, true}]}`
 to replace them with a generic body

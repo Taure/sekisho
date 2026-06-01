@@ -17,7 +17,9 @@
     read_api_requires_admin/1,
     read_api_lists_keys_without_secrets/1,
     read_api_lists_usage_filtered/1,
-    read_api_lists_audit/1
+    read_api_lists_audit/1,
+    revoke_endpoint_disables_key/1,
+    expired_key_rejected_by_gateway/1
 ]).
 
 -include_lib("common_test/include/ct.hrl").
@@ -43,7 +45,9 @@ all() ->
         read_api_requires_admin,
         read_api_lists_keys_without_secrets,
         read_api_lists_usage_filtered,
-        read_api_lists_audit
+        read_api_lists_audit,
+        revoke_endpoint_disables_key,
+        expired_key_rejected_by_gateway
     ].
 
 init_per_suite(Config) ->
@@ -342,6 +346,45 @@ read_api_lists_audit(Config) ->
     #{~"data" := [Row | _]} = json:decode(Resp),
     ?assertEqual(~"request", maps:get(~"event", Row)),
     ?assertEqual(~"team-audit", maps:get(~"team", Row)).
+
+revoke_endpoint_disables_key(Config) ->
+    Base = ?config(stub_base, Config),
+    os:putenv("SEKISHO_ADMIN_TOKEN", "admin-secret"),
+    {ok, UpId} = sekisho_upstreams:create(#{
+        name => ~"revoke-ep",
+        format => ~"anthropic",
+        base_url => Base,
+        auth_mode => ~"api_key",
+        credential => ~"sk-stub"
+    }),
+    {ok, #{id := KeyId, token := Token}} = sekisho_keys:issue(~"team-rev", UpId, infinity),
+    {200, _} = post("/anthropic/v1/messages", Token, #{~"model" => ~"claude", ~"messages" => []}),
+    Path = "/admin/keys/" ++ binary_to_list(KeyId) ++ "/revoke",
+    {RC, _} = admin_post(Path, ~"admin-secret", #{}),
+    ?assertEqual(200, RC),
+    %% the revoked key now fails at the gateway
+    {Code, _} = post("/anthropic/v1/messages", Token, #{~"model" => ~"claude", ~"messages" => []}),
+    ?assertEqual(401, Code).
+
+expired_key_rejected_by_gateway(Config) ->
+    Base = ?config(stub_base, Config),
+    os:putenv("SEKISHO_ADMIN_TOKEN", "admin-secret"),
+    {C1, R1} = admin_post("/admin/upstreams", ~"admin-secret", #{
+        name => ~"exp-ep",
+        format => ~"anthropic",
+        base_url => Base,
+        auth_mode => ~"api_key",
+        credential => ~"sk-x"
+    }),
+    ?assertEqual(201, C1),
+    #{~"id" := UpId} = json:decode(R1),
+    {C2, R2} = admin_post("/admin/keys", ~"admin-secret", #{
+        team => ~"t-exp", upstream_id => UpId, expires_at => ~"2000-01-01T00:00:00Z"
+    }),
+    ?assertEqual(201, C2),
+    #{~"token" := Token} = json:decode(R2),
+    {Code, _} = post("/anthropic/v1/messages", Token, #{~"model" => ~"claude", ~"messages" => []}),
+    ?assertEqual(401, Code).
 
 %% --- helpers ---
 

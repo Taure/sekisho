@@ -8,7 +8,7 @@ back).
 
 -include_lib("kernel/include/logger.hrl").
 
--export([create_upstream/1, issue_key/1]).
+-export([create_upstream/1, issue_key/1, revoke_key/1]).
 
 create_upstream(Req) ->
     with_admin(Req, fun(Body) ->
@@ -45,14 +45,61 @@ issue_key(Req) ->
                 null -> infinity;
                 N when is_integer(N) -> N
             end,
-        case sekisho_keys:issue(Team, UpstreamId, Budget) of
+        Opts = expiry_opts(maps:get(~"expires_at", Body, null)),
+        case sekisho_keys:issue(Team, UpstreamId, Budget, Opts) of
             {ok, #{id := Id, token := Token}} ->
+                _ = sekisho_audit:write(#{
+                    event => ~"key_issued", virtual_key_id => Id, team => Team
+                }),
                 {status, 201, jh(), j(#{id => Id, token => Token})};
             {error, Reason} ->
                 ?LOG_ERROR(#{event => issue_key_failed, reason => Reason}),
                 {status, 500, jh(), j(#{error => ~"internal error"})}
         end
     end).
+
+revoke_key(Req) ->
+    case sekisho_admin_auth:authorised(Req) of
+        true ->
+            case maps:get(~"id", maps:get(bindings, Req, #{}), undefined) of
+                Id when is_binary(Id), byte_size(Id) > 0 -> do_revoke(Id);
+                _ -> {status, 400, jh(), j(#{error => ~"bad request"})}
+            end;
+        false ->
+            {status, 401, jh(), j(#{error => ~"unauthorized"})}
+    end.
+
+do_revoke(Id) ->
+    case sekisho_keys:revoke(Id) of
+        ok ->
+            _ = sekisho_audit:write(#{event => ~"key_revoked", virtual_key_id => Id}),
+            {status, 200, jh(), j(#{id => Id, enabled => false})};
+        {error, Reason} ->
+            ?LOG_ERROR(#{event => revoke_key_failed, reason => Reason}),
+            {status, 500, jh(), j(#{error => ~"internal error"})}
+    end.
+
+expiry_opts(null) ->
+    #{};
+expiry_opts(Bin) when is_binary(Bin) ->
+    case parse_iso8601(Bin) of
+        {ok, Dt} -> #{expires_at => Dt};
+        error -> error(bad_expires_at)
+    end.
+
+parse_iso8601(Bin) ->
+    try
+        <<Y:4/binary, "-", Mo:2/binary, "-", D:2/binary, "T", H:2/binary, ":", Mi:2/binary, ":",
+            S:2/binary, _/binary>> = Bin,
+        {ok, {
+            {bin_int(Y), bin_int(Mo), bin_int(D)},
+            {bin_int(H), bin_int(Mi), bin_int(S)}
+        }}
+    catch
+        _:_ -> error
+    end.
+
+bin_int(B) -> binary_to_integer(B).
 
 with_admin(Req0, Fun) ->
     case sekisho_admin_auth:authorised(Req0) of

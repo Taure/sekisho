@@ -32,6 +32,9 @@ routes(_Environment) ->
                 {"/admin/keys", fun sekisho_admin_read_controller:list_keys/1, #{
                     methods => [get]
                 }},
+                {"/admin/keys/:id/revoke", fun sekisho_admin_controller:revoke_key/1, #{
+                    methods => [post]
+                }},
                 {"/admin/usage", fun sekisho_admin_read_controller:list_usage/1, #{
                     methods => [get]
                 }},

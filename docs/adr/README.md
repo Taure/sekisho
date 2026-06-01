@@ -24,3 +24,4 @@ a merged ADR - supersede it.
 | [0004](0004-upstream-error-body-passthrough.md) | Pass through upstream error bodies, with an opt-in mask |
 | [0005](0005-prompt-cache-token-accounting.md) | Prompt-cache token accounting |
 | [0006](0006-read-api.md) | Admin read API |
+| [0007](0007-key-lifecycle.md) | Key lifecycle: revocation and expiry |

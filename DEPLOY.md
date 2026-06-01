@@ -48,9 +48,13 @@ curl -sX POST "$BASE/admin/upstreams" -H "authorization: Bearer $ADMIN" \
 curl -sX POST "$BASE/admin/upstreams" -H "authorization: Bearer $ADMIN" \
   -d '{"name":"embeddings","format":"openai","base_url":"https://api.openai.com/v1","auth_mode":"api_key","credential":"sk-..."}'
 
-# Mint a virtual key for a team/consumer (the token is returned once)
+# Mint a virtual key for a team/consumer (the token is returned once).
+# Optional "expires_at" (ISO-8601 UTC) sets a hard expiry.
 curl -sX POST "$BASE/admin/keys" -H "authorization: Bearer $ADMIN" \
-  -d '{"team":"my-app","upstream_id":"<upstream-id>","budget_tokens":2000000}'
+  -d '{"team":"my-app","upstream_id":"<upstream-id>","budget_tokens":2000000,"expires_at":"2026-12-31T23:59:59Z"}'
+
+# Revoke a key (disables it; revoked keys fail verification immediately)
+curl -sX POST "$BASE/admin/keys/<key-id>/revoke" -H "authorization: Bearer $ADMIN"
 ```
 
 Consumers then call `POST /anthropic/v1/messages`, `POST /openai/v1/chat/completions`,

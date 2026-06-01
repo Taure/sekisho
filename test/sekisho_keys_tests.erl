@@ -37,3 +37,16 @@ decode_hex_rejects_non_hex_test() ->
 verify_rejects_non_hex_secret_test() ->
     ?assertEqual({error, invalid}, sekisho_keys:verify(~"sk-sekisho-deadbeef-zz")),
     ?assertEqual({error, invalid}, sekisho_keys:verify(~"sk-sekisho-deadbeef-abc")).
+
+expired_never_when_undefined_test() ->
+    ?assertEqual(false, sekisho_keys:expired(undefined, {{2026, 6, 1}, {0, 0, 0}})).
+
+expired_true_when_past_test() ->
+    ?assert(sekisho_keys:expired({{2026, 1, 1}, {0, 0, 0}}, {{2026, 6, 1}, {0, 0, 0}})).
+
+expired_true_at_exact_instant_test() ->
+    Now = {{2026, 6, 1}, {12, 0, 0}},
+    ?assert(sekisho_keys:expired(Now, Now)).
+
+expired_false_when_future_test() ->
+    ?assertNot(sekisho_keys:expired({{2027, 1, 1}, {0, 0, 0}}, {{2026, 6, 1}, {0, 0, 0}})).
