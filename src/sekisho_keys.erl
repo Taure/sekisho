@@ -10,7 +10,7 @@ database holds only `sha256(salt || secret)` and the salt.
 
 -export([issue/3, verify/1]).
 %% Exported for unit tests (pure, no database).
--export([parse_token/1, hash_secret/2]).
+-export([parse_token/1, hash_secret/2, decode_hex/1]).
 
 -define(SCHEMA, sekisho_virtual_key_schema).
 
@@ -71,10 +71,15 @@ verify(_) ->
     {error, invalid}.
 
 verify_secret(Id, SecretHex) ->
+    case decode_hex(SecretHex) of
+        {ok, SecretRaw} -> verify_secret_decoded(Id, SecretRaw);
+        error -> {error, invalid}
+    end.
+
+verify_secret_decoded(Id, SecretRaw) ->
     case sekisho_repo:get(?SCHEMA, Id) of
         {ok, #{token_hash := Hash, token_salt := SaltHex, enabled := Enabled} = Row} ->
             SaltRaw = binary:decode_hex(SaltHex),
-            SecretRaw = binary:decode_hex(SecretHex),
             case constant_eq(hash_secret(SaltRaw, SecretRaw), Hash) of
                 true when Enabled -> {ok, Row};
                 true -> {error, disabled};
@@ -82,6 +87,16 @@ verify_secret(Id, SecretHex) ->
             end;
         _ ->
             {error, invalid}
+    end.
+
+%% A malformed (non-hex / odd-length) secret is an invalid credential, not a
+%% crash. Decoding before the database lookup also keeps the 401 response
+%% identical whether or not the key id exists.
+decode_hex(Hex) ->
+    try
+        {ok, binary:decode_hex(Hex)}
+    catch
+        _:_ -> error
     end.
 
 -doc "Parse `sk-sekisho-<id>-<secret>` into its id and secret (hex) parts.".
