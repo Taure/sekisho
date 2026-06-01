@@ -26,3 +26,4 @@ a merged ADR - supersede it.
 | [0006](0006-read-api.md) | Admin read API |
 | [0007](0007-key-lifecycle.md) | Key lifecycle: revocation and expiry |
 | [0008](0008-cost-in-currency.md) | Cost in currency |
+| [0009](0009-upstream-retries.md) | Bounded upstream retries with backoff |

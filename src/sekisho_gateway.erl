@@ -25,7 +25,7 @@ This mirrors the `gakudan_liveboard_sse` pattern (see novaframework/nova#387).
 -export([forward/2, forward/3, register/0, handle_stream/3]).
 %% Pure helpers, exported for unit tests.
 -export([key_from_headers/1, target_url/6, rewrite_body/4, usage/3, stream_usage/2]).
--export([upstream_error_body/2]).
+-export([upstream_error_body/2, retryable/1]).
 
 -define(TIMEOUT, 120_000).
 -define(VERTEX_ANTHROPIC_VERSION, ~"vertex-2023-10-16").
@@ -101,7 +101,7 @@ do_request(Format, Op, Key, Model, Url, AuthHeaders, BodyMap) ->
         iolist_to_binary(json:encode(BodyMap))
     },
     HttpOpts = [{timeout, ?TIMEOUT}, {ssl, sekisho_http:ssl_opts()}],
-    case httpc:request(post, Request, HttpOpts, [{body_format, binary}]) of
+    case request_with_retries(Request, HttpOpts, 1) of
         {ok, {{_, 200, _}, _RespHeaders, RespBody}} ->
             Usage = usage(Format, Op, json:decode(RespBody)),
             _ = sekisho_ledger:record(Key, Model, Usage),
@@ -112,6 +112,39 @@ do_request(Format, Op, Key, Model, Url, AuthHeaders, BodyMap) ->
             ?LOG_ERROR(#{event => upstream_request_failed, reason => Reason}),
             {status, 502, json_headers(), json(#{error => ~"upstream error"})}
     end.
+
+%% Bounded retry on transport errors and retryable statuses (429, 5xx) with
+%% exponential backoff + jitter. The forward is an idempotent re-send of the same
+%% buffered request, so a retry cannot duplicate a side effect the client sees -
+%% usage is accounted only on the final 200. Streaming is never retried (a partial
+%% stream may already have reached the client).
+request_with_retries(Request, HttpOpts, Attempt) ->
+    Result = httpc:request(post, Request, HttpOpts, [{body_format, binary}]),
+    case {retryable(Result), Attempt >= max_attempts()} of
+        {true, false} ->
+            backoff(Attempt),
+            request_with_retries(Request, HttpOpts, Attempt + 1);
+        {_, _} ->
+            Result
+    end.
+
+retryable({error, _}) -> true;
+retryable({ok, {{_, 429, _}, _, _}}) -> true;
+retryable({ok, {{_, Code, _}, _, _}}) when Code >= 500, Code =< 599 -> true;
+retryable(_) -> false.
+
+backoff(Attempt) ->
+    #{base_delay_ms := Base, max_delay_ms := Max} = retry_config(),
+    Capped = min(Max, Base * (1 bsl (Attempt - 1))),
+    Jitter = rand:uniform(Base),
+    timer:sleep(Capped + Jitter).
+
+max_attempts() ->
+    maps:get(max_attempts, retry_config()).
+
+retry_config() ->
+    Defaults = #{max_attempts => 3, base_delay_ms => 200, max_delay_ms => 2000},
+    maps:merge(Defaults, application:get_env(sekisho, retry, #{})).
 
 %% --- streaming forward (true SSE passthrough) ---
 

@@ -132,6 +132,25 @@ stream_usage_anthropic_cached_test() ->
         sekisho_gateway:stream_usage(~"anthropic", Body)
     ).
 
+%% --- retryable (ADR 0009) ---
+
+retryable_on_transport_error_test() ->
+    ?assert(sekisho_gateway:retryable({error, timeout})).
+
+retryable_on_429_test() ->
+    ?assert(sekisho_gateway:retryable({ok, {{~"HTTP/1.1", 429, ~"Too Many Requests"}, [], ~"{}"}})).
+
+retryable_on_5xx_test() ->
+    ?assert(sekisho_gateway:retryable({ok, {{~"HTTP/1.1", 503, ~"x"}, [], ~"{}"}})),
+    ?assert(sekisho_gateway:retryable({ok, {{~"HTTP/1.1", 500, ~"x"}, [], ~"{}"}})).
+
+not_retryable_on_2xx_test() ->
+    ?assertNot(sekisho_gateway:retryable({ok, {{~"HTTP/1.1", 200, ~"OK"}, [], ~"{}"}})).
+
+not_retryable_on_4xx_except_429_test() ->
+    ?assertNot(sekisho_gateway:retryable({ok, {{~"HTTP/1.1", 400, ~"x"}, [], ~"{}"}})),
+    ?assertNot(sekisho_gateway:retryable({ok, {{~"HTTP/1.1", 404, ~"x"}, [], ~"{}"}})).
+
 %% --- upstream_error_body (ADR 0004) ---
 
 upstream_error_passthrough_default_test() ->

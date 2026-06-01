@@ -63,9 +63,11 @@ See [ADR 0006](docs/adr/0006-read-api.md).
 v0.1. See [docs/adr/0001-gateway-security-model.md](docs/adr/0001-gateway-security-model.md)
 for the architecture and threat model. SSE streaming passthrough (with usage
 accounting), an OpenAI embeddings lane (`POST /openai/v1/embeddings`), and an
-admin read API, key revocation/expiry, and config-driven cost-in-currency have
-all shipped. Anthropic prompt-cache tokens are accounted in the ledger, budget,
-and cost (see [ADR 0005](docs/adr/0005-prompt-cache-token-accounting.md),
+admin read API, key revocation/expiry, config-driven cost-in-currency, and
+bounded upstream retries (429/5xx, see
+[ADR 0009](docs/adr/0009-upstream-retries.md)) have all shipped. Anthropic
+prompt-cache tokens are accounted in the ledger, budget, and cost (see
+[ADR 0005](docs/adr/0005-prompt-cache-token-accounting.md),
 [ADR 0008](docs/adr/0008-cost-in-currency.md)). Non-2xx upstream
 bodies pass through by default; set `{sekisho, [{mask_upstream_errors, true}]}`
 to replace them with a generic body

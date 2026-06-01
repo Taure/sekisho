@@ -22,14 +22,19 @@ is_stream(Body) ->
     end.
 
 json_reply(~"/v1/messages", Body, Req) ->
-    Resp =
-        case wants_cache(Body) of
-            true ->
-                ~"{\"id\":\"msg_1\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"}],\"usage\":{\"input_tokens\":11,\"output_tokens\":7,\"cache_creation_input_tokens\":30,\"cache_read_input_tokens\":120}}";
-            false ->
-                ~"{\"id\":\"msg_1\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"}],\"usage\":{\"input_tokens\":11,\"output_tokens\":7}}"
-        end,
-    cowboy_req:reply(200, json_ct(), Resp, Req);
+    case transient_fail(Body) of
+        true ->
+            cowboy_req:reply(503, json_ct(), ~"{\"error\":\"overloaded\"}", Req);
+        false ->
+            Resp =
+                case wants_cache(Body) of
+                    true ->
+                        ~"{\"id\":\"msg_1\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"}],\"usage\":{\"input_tokens\":11,\"output_tokens\":7,\"cache_creation_input_tokens\":30,\"cache_read_input_tokens\":120}}";
+                    false ->
+                        ~"{\"id\":\"msg_1\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"}],\"usage\":{\"input_tokens\":11,\"output_tokens\":7}}"
+                end,
+            cowboy_req:reply(200, json_ct(), Resp, Req)
+    end;
 json_reply(~"/chat/completions", _Body, Req) ->
     Resp =
         ~"{\"id\":\"chatcmpl_1\",\"choices\":[],\"usage\":{\"prompt_tokens\":13,\"completion_tokens\":5}}",
@@ -45,6 +50,21 @@ wants_cache(Body) ->
     try json:decode(Body) of
         #{~"sekisho_test_cache" := true} -> true;
         _ -> false
+    catch
+        _:_ -> false
+    end.
+
+%% Fail with 503 for the first N requests carrying the same fail-key, then
+%% succeed - exercising the gateway's bounded retry. State lives in a named ETS
+%% table created lazily on first use.
+transient_fail(Body) ->
+    try json:decode(Body) of
+        #{~"sekisho_test_fail_times" := N, ~"sekisho_test_fail_key" := KeyBin} when is_integer(N) ->
+            Key = {fail, KeyBin},
+            Seen = ets:update_counter(sekisho_stub_state, Key, 1, {Key, 0}),
+            Seen =< N;
+        _ ->
+            false
     catch
         _:_ -> false
     end.

@@ -20,7 +20,9 @@
     read_api_lists_audit/1,
     revoke_endpoint_disables_key/1,
     expired_key_rejected_by_gateway/1,
-    cost_micros_recorded_on_ledger/1
+    cost_micros_recorded_on_ledger/1,
+    retries_then_succeeds_on_5xx/1,
+    retries_exhausted_returns_5xx/1
 ]).
 
 -include_lib("common_test/include/ct.hrl").
@@ -49,22 +51,35 @@ all() ->
         read_api_lists_audit,
         revoke_endpoint_disables_key,
         expired_key_rejected_by_gateway,
-        cost_micros_recorded_on_ledger
+        cost_micros_recorded_on_ledger,
+        retries_then_succeeds_on_5xx,
+        retries_exhausted_returns_5xx
     ].
 
 init_per_suite(Config) ->
     os:putenv("SEKISHO_MASTER_KEY", ?MASTER_KEY),
     {ok, _} = application:ensure_all_started(sekisho),
     {ok, _} = application:ensure_all_started(inets),
+    Holder = spawn(fun() ->
+        ets:new(sekisho_stub_state, [named_table, public, set]),
+        receive
+            stop -> ok
+        end
+    end),
     Dispatch = cowboy_router:compile([{'_', [{"/[...]", sekisho_stub_upstream, []}]}]),
     {ok, _} = cowboy:start_clear(?STUB, [{port, 0}], #{env => #{dispatch => Dispatch}}),
     [
-        {stub_base, list_to_binary("http://127.0.0.1:" ++ integer_to_list(ranch:get_port(?STUB)))}
+        {stub_base, list_to_binary("http://127.0.0.1:" ++ integer_to_list(ranch:get_port(?STUB)))},
+        {table_holder, Holder}
         | Config
     ].
 
-end_per_suite(_Config) ->
+end_per_suite(Config) ->
     _ = cowboy:stop_listener(?STUB),
+    case ?config(table_holder, Config) of
+        Pid when is_pid(Pid) -> Pid ! stop;
+        _ -> ok
+    end,
     application:stop(sekisho),
     ok.
 
@@ -415,6 +430,61 @@ cost_micros_recorded_on_ledger(Config) ->
         case Prev of
             {ok, V} -> application:set_env(sekisho, pricing, V);
             undefined -> application:unset_env(sekisho, pricing)
+        end
+    end.
+
+retries_then_succeeds_on_5xx(Config) ->
+    Base = ?config(stub_base, Config),
+    with_retry_config(#{max_attempts => 3, base_delay_ms => 1, max_delay_ms => 2}, fun() ->
+        {ok, UpId} = sekisho_upstreams:create(#{
+            name => ~"retry-ok",
+            format => ~"anthropic",
+            base_url => Base,
+            auth_mode => ~"api_key",
+            credential => ~"sk-stub"
+        }),
+        {ok, #{token := Token}} = sekisho_keys:issue(~"team-retry", UpId, infinity),
+        %% fail twice (503), succeed on the third attempt
+        {Code, Resp} = post("/anthropic/v1/messages", Token, #{
+            ~"model" => ~"claude",
+            ~"messages" => [],
+            ~"sekisho_test_fail_times" => 2,
+            ~"sekisho_test_fail_key" => ~"ok-case"
+        }),
+        ?assertEqual(200, Code),
+        ?assertMatch(#{~"id" := ~"msg_1"}, json:decode(Resp))
+    end).
+
+retries_exhausted_returns_5xx(Config) ->
+    Base = ?config(stub_base, Config),
+    with_retry_config(#{max_attempts => 2, base_delay_ms => 1, max_delay_ms => 2}, fun() ->
+        {ok, UpId} = sekisho_upstreams:create(#{
+            name => ~"retry-exhaust",
+            format => ~"anthropic",
+            base_url => Base,
+            auth_mode => ~"api_key",
+            credential => ~"sk-stub"
+        }),
+        {ok, #{token := Token}} = sekisho_keys:issue(~"team-retry2", UpId, infinity),
+        %% fail more times than attempts allow; the upstream 503 is returned
+        {Code, _} = post("/anthropic/v1/messages", Token, #{
+            ~"model" => ~"claude",
+            ~"messages" => [],
+            ~"sekisho_test_fail_times" => 9,
+            ~"sekisho_test_fail_key" => ~"exhaust-case"
+        }),
+        ?assertEqual(503, Code)
+    end).
+
+with_retry_config(Cfg, Fun) ->
+    Prev = application:get_env(sekisho, retry),
+    application:set_env(sekisho, retry, Cfg),
+    try
+        Fun()
+    after
+        case Prev of
+            {ok, V} -> application:set_env(sekisho, retry, V);
+            undefined -> application:unset_env(sekisho, retry)
         end
     end.
 
