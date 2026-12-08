@@ -27,8 +27,10 @@
     tpm_limit_enforced/1,
     audit_chain_verifies/1,
     audit_chain_detects_tamper/1,
-    no_body_bytes_reach_ledger_or_audit/1
+    no_body_bytes_reach_ledger_or_audit/1,
+    stream_keeps_connection/1
 ]).
+-export([log/2]).
 
 -include_lib("common_test/include/ct.hrl").
 -include_lib("stdlib/include/assert.hrl").
@@ -63,7 +65,8 @@ all() ->
         tpm_limit_enforced,
         audit_chain_verifies,
         audit_chain_detects_tamper,
-        no_body_bytes_reach_ledger_or_audit
+        no_body_bytes_reach_ledger_or_audit,
+        stream_keeps_connection
     ].
 
 init_per_suite(Config) ->
@@ -610,6 +613,61 @@ no_body_bytes_reach_ledger_or_audit(Config) ->
 contains_marker(Row, Marker) ->
     Flat = iolist_to_binary(io_lib:format("~p", [Row])),
     binary:match(Flat, Marker) =/= nomatch.
+
+stream_keeps_connection(Config) ->
+    Base = ?config(stub_base, Config),
+    {ok, UpId} = sekisho_upstreams:create(#{
+        name => ~"stub-keepalive",
+        format => ~"anthropic",
+        base_url => Base,
+        auth_mode => ~"api_key",
+        credential => ~"sk-stub"
+    }),
+    {ok, #{token := Token}} = sekisho_keys:issue(~"team-k", UpId, infinity),
+    ok = logger:add_handler(key_capture, ?MODULE, #{config => #{pid => self()}}),
+    try
+        {ok, Sock} = gen_tcp:connect("127.0.0.1", 8080, [binary, {active, false}]),
+        Body = iolist_to_binary(
+            json:encode(#{~"model" => ~"claude", ~"messages" => [], ~"stream" => true})
+        ),
+        ok = gen_tcp:send(Sock, [
+            ~"POST /anthropic/v1/messages HTTP/1.1\r\nhost: localhost\r\n",
+            ~"authorization: Bearer ",
+            Token,
+            ~"\r\ncontent-type: application/json\r\ncontent-length: ",
+            integer_to_binary(byte_size(Body)),
+            ~"\r\n\r\n",
+            Body
+        ]),
+        Stream = recv_until(Sock, ~"\r\n0\r\n\r\n", <<>>),
+        ?assertMatch(<<"HTTP/1.1 200", _/binary>>, Stream),
+        ?assertNotEqual(nomatch, binary:match(Stream, ~"message_stop")),
+        ok = gen_tcp:send(Sock, ~"GET /health HTTP/1.1\r\nhost: localhost\r\n\r\n"),
+        Health = recv_until(Sock, ~"\r\n\r\n", <<>>),
+        ?assertMatch(<<"HTTP/1.1 200", _/binary>>, Health),
+        ok = gen_tcp:close(Sock),
+        ?assertEqual([], [Event || Event <- logged(), contains_marker(Event, Token)])
+    after
+        logger:remove_handler(key_capture)
+    end.
+
+log(Event, #{config := #{pid := Pid}}) ->
+    Pid ! {logged, Event}.
+
+logged() ->
+    receive
+        {logged, Event} -> [Event | logged()]
+    after 500 -> []
+    end.
+
+recv_until(Sock, End, Acc) ->
+    case binary:match(Acc, End) of
+        nomatch ->
+            {ok, Data} = gen_tcp:recv(Sock, 0, 5000),
+            recv_until(Sock, End, <<Acc/binary, Data/binary>>);
+        _ ->
+            Acc
+    end.
 
 %% --- helpers ---
 

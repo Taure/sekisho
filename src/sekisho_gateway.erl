@@ -5,43 +5,31 @@ the budget, resolves the upstream, forwards the request (rewriting only what the
 upstream needs), accounts the usage, and returns the provider's response.
 
 Non-streaming requests are forwarded synchronously and returned as a buffered
-body. Streaming requests (`stream: true`) use true SSE passthrough: the
-controller returns `{stream, ...}`, picked up by a Nova return-handler
-(`handle_stream/3`, registered via `register/0`). That handler forwards to the
-upstream with `httpc` async streaming, relays each chunk to the client with
-`cowboy_req:stream_body/3`, accounts usage at `stream_end`, and then exits -
-never returning, so Nova's post-handler `cowboy_req:reply` (which would crash
-with `{response_already_sent}`) never runs. The stream-vs-error decision is made
+body. Streaming requests (`stream: true`) use true SSE passthrough through
+`stream/4`, called from `sekisho_stream_handler`, a plain Cowboy handler, so
+Nova never replies after the stream. The stream-vs-error decision is made
 before `stream_reply`, so an upstream that errors still yields a clean status.
-This mirrors the `gakudan_liveboard_sse` pattern (see novaframework/nova#387).
+See ADR 0012.
 """.
 
 -include_lib("kernel/include/logger.hrl").
 
-%% handle_stream/3's 2nd arg is Nova's controller callback - part of the
-%% return-handler contract, unused here.
--hank([{unnecessary_function_arguments, [{handle_stream, 3, 2}]}]).
-
--export([forward/2, forward/3, register/0, handle_stream/3]).
+-export([forward/3, stream/4]).
 %% Pure helpers, exported for unit tests.
 -export([key_from_headers/1, target_url/6, rewrite_body/4, usage/3, stream_usage/2]).
 -export([upstream_error_body/2, retryable/1]).
 
+-export_type([result/0]).
+
+-type result() ::
+    {status, cowboy:http_status(), cowboy:http_headers(), binary()}
+    | {stream, cowboy:http_status(), cowboy:http_headers(), map()}.
+
 -define(TIMEOUT, 120_000).
 -define(VERTEX_ANTHROPIC_VERSION, ~"vertex-2023-10-16").
 
--doc "Register the `{stream, ...}` Nova return-handler. Call once at app start.".
--spec register() -> ok | {error, atom()}.
-register() ->
-    nova_handlers:register_handler(stream, fun ?MODULE:handle_stream/3).
-
--doc "Forward a chat request (Anthropic Messages / OpenAI Chat Completions).".
--spec forward(anthropic | openai, cowboy_req:req()) -> tuple().
-forward(Lane, Req0) ->
-    forward(Lane, chat, Req0).
-
 -doc "Forward a request for a given operation (`chat` or `embeddings`).".
--spec forward(anthropic | openai, chat | embeddings, cowboy_req:req()) -> tuple().
+-spec forward(anthropic | openai, chat | embeddings, cowboy_req:req()) -> result().
 forward(Lane, Op, Req0) ->
     {ok, Body, Req1} = cowboy_req:read_body(Req0),
     case authenticate(Req1) of
@@ -167,8 +155,15 @@ retry_config() ->
 
 %% --- streaming forward (true SSE passthrough) ---
 
--doc "Nova `{stream, ...}` return-handler. Holds the connection; never returns on success.".
-handle_stream({stream, Code, Headers, Spec}, _Callback, Req0) ->
+-doc """
+Serve a `{stream, Code, Headers, Spec}` from `forward/3`: relay the upstream SSE
+stream to the client and return the finished `Req`. Upstream errors before the
+first chunk are replied to with a buffered status. Nothing raises once the
+stream has started.
+""".
+-spec stream(cowboy:http_status(), cowboy:http_headers(), map(), cowboy_req:req()) ->
+    cowboy_req:req().
+stream(Code, Headers, Spec, Req0) ->
     ensure_started(),
     #{url := Url, auth_headers := AuthHeaders, body := Body} = Spec,
     Request = {
@@ -195,7 +190,7 @@ await_first(ReqId, Code, Headers, Req0, Spec) ->
             relay(ReqId, Req, Spec, <<>>);
         {http, {ReqId, {{_, UpCode, _}, _Hdrs, UpBody}}} ->
             %% Non-2xx: httpc does not stream it. Pass the provider status + body
-            %% through as a normal buffered reply (masked when configured).
+            %% through as a buffered reply (masked when configured).
             passthrough_reply(Req0, UpCode, upstream_error_body(UpCode, UpBody));
         {http, {ReqId, {error, Reason}}} ->
             ?LOG_ERROR(#{event => upstream_stream_error, reason => Reason}),
@@ -216,34 +211,41 @@ relay(ReqId, Req, Spec, Acc) ->
             %% stream complete.
             account_stream(Spec, Acc),
             ok = cowboy_req:stream_body(<<>>, fin, Req),
-            exit(normal);
+            Req;
         {http, {ReqId, {error, Reason}}} ->
             ?LOG_ERROR(#{event => upstream_stream_interrupted, reason => Reason}),
-            _ = cowboy_req:stream_body(<<>>, fin, Req),
-            exit(normal)
+            ok = cowboy_req:stream_body(<<>>, fin, Req),
+            Req
     after ?TIMEOUT ->
         _ = httpc:cancel_request(ReqId),
-        _ = cowboy_req:stream_body(<<>>, fin, Req),
-        exit(normal)
+        ok = cowboy_req:stream_body(<<>>, fin, Req),
+        Req
     end.
 
 account_stream(#{format := Format, key := Key, model := Model}, Acc) ->
-    Usage = stream_usage(Format, Acc),
-    _ = sekisho_ledger:record(Key, Model, Usage),
-    _ = sekisho_ratelimit:add_tokens(maps:get(id, Key), total_tokens(Usage)),
-    ok.
+    try
+        Usage = stream_usage(Format, Acc),
+        _ = sekisho_ledger:record(Key, Model, Usage),
+        _ = sekisho_ratelimit:add_tokens(maps:get(id, Key), total_tokens(Usage)),
+        ok
+    catch
+        Class:Reason ->
+            ?LOG_ERROR(#{
+                event => stream_accounting_failed,
+                virtual_key_id => maps:get(id, Key),
+                class => Class,
+                reason => Reason
+            })
+    end.
 
 total_tokens(#{input := In, output := Out, cache_creation := Cc, cache_read := Cr}) ->
     In + Out + Cc + Cr.
 
-%% Buffered reply built without stream_reply, so Nova's render_response replies.
 error_reply(Req0, Code, Message) ->
     passthrough_reply(Req0, Code, json(#{error => Message})).
 
 passthrough_reply(Req0, Code, Body) ->
-    Req1 = cowboy_req:set_resp_headers(json_headers(), Req0),
-    Req2 = cowboy_req:set_resp_body(Body, Req1#{resp_status_code => Code}),
-    {ok, Req2}.
+    cowboy_req:reply(Code, json_headers(), Body, Req0).
 
 %% --- auth ---
 
