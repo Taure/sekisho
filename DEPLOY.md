@@ -12,6 +12,7 @@ docker build -t sekisho .
 docker run -p 8080:8080 \
   -e SEKISHO_DB=sekisho -e SEKISHO_DB_HOST=... -e SEKISHO_DB_PORT=5432 \
   -e SEKISHO_DB_USER=... -e SEKISHO_DB_PASSWORD=... \
+  -e SEKISHO_DB_CA_FILE=/certs/db-ca.pem -v /path/to/certs:/certs:ro \
   -e SEKISHO_MASTER_KEY=... -e SEKISHO_ADMIN_TOKEN=... \
   sekisho
 ```
@@ -20,10 +21,34 @@ docker run -p 8080:8080 \
 | --- | --- | --- |
 | `SEKISHO_DB`, `SEKISHO_DB_HOST`, `SEKISHO_DB_PORT`, `SEKISHO_DB_USER`, `SEKISHO_DB_PASSWORD` | yes | Postgres connection. The password is read from the environment on each connection attempt, never written into `sys.config`. |
 | `SEKISHO_MASTER_KEY` | yes | 32-byte hex (or base64); encrypts provider creds at rest. Generate once, keep it. |
+| `SEKISHO_DB_CA_FILE` | yes | PEM file of the CA that signed the Postgres server certificate. |
 | `SEKISHO_ADMIN_TOKEN` | yes | bearer token guarding `/admin/*`. |
 | `PORT` | no | listener port (default 8080). |
 
 The schema is created at boot (`kura_migrator:migrate/1`). Check `GET /health`.
+
+The release connects to Postgres over TLS only, verifying the server certificate
+against `SEKISHO_DB_CA_FILE` and the host name against `SEKISHO_DB_HOST`, and
+authenticates with SCRAM-SHA-256 bound to the TLS channel (`channel_binding =>
+require`, `auth => [scram_sha_256]`). The server needs TLS enabled and the role's
+password stored as SCRAM (`password_encryption = scram-sha-256`, the default
+since Postgres 14), with `hostssl ... scram-sha-256` in `pg_hba.conf`. A server
+that offers MD5, a cleartext password or no TLS is refused. See
+[ADR 0013](docs/adr/0013-db-tls-and-credential-binding.md).
+
+### Upgrading from a release before credential binding
+
+Provider credentials are now encrypted bound to their upstream row. Rows written
+by an older release stay unusable (`credential_unbound`, logged per request)
+until they are rebound once, on the running node:
+
+```bash
+bin/sekisho eval 'sekisho_upstreams:rebind_credentials().'
+```
+
+It answers `{ok, #{rebound => N, failed => [Id]}}` and is safe to run again.
+Run it straight after the upgrade, while the upstream rows are known to be
+untouched: it binds each credential to the target its row holds at that moment.
 
 Non-2xx upstream bodies pass through to the client by default. To mask them with
 a generic body (status preserved), set `{sekisho, [{mask_upstream_errors, true}]}`
