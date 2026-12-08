@@ -28,10 +28,8 @@ jobs:
       enable-coverage: true
       enable-elp-lint: false
       enable-elp-eqwalize: false
-      # SBOM disabled: rebar3_sbom crashes on the root app's atom `{vsn, git}`
-      # (unicode:characters_to_binary(git) in dep_info/4). Every dep is on Hex now.
-      enable-sbom: false
-      enable-sbom-scan: false
+      enable-sbom: true
+      enable-sbom-scan: true
       enable-dependency-submission: true
       enable-summary: true
       extra-services-compose: 'docker-compose.ci.yml'
