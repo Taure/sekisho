@@ -31,7 +31,7 @@
                 host => ~"${SEKISHO_DB_HOST}",
                 port => ${SEKISHO_DB_PORT},
                 user => ~"${SEKISHO_DB_USER}",
-                password => ~"${SEKISHO_DB_PASSWORD}",
+                password => {env, "SEKISHO_DB_PASSWORD"},
                 pool_size => 10
             }
         }}

@@ -9,10 +9,17 @@ repos_declare_backend_test_() ->
     [{File, fun() -> check_repos(File) end} || File <- config_files()].
 
 check_repos(File) ->
-    {kura, [_ | _] = Kura} = lists:keyfind(kura, 1, consult(File)),
-    #{sekisho_repo := #{} = Repo} = proplists:get_value(repos, Kura),
+    Repo = repo(File),
     ?assertMatch(#{backend := kura_backend_postgres}, Repo),
     ?assertMatch({ok, _}, kura_pool_minato:connection(Repo)).
+
+prod_password_from_env_test() ->
+    ?assertMatch(#{password := {env, "SEKISHO_DB_PASSWORD"}}, repo("config/prod_sys.config.src")).
+
+repo(File) ->
+    {kura, [_ | _] = Kura} = lists:keyfind(kura, 1, consult(File)),
+    #{sekisho_repo := #{} = Repo} = proplists:get_value(repos, Kura),
+    Repo.
 
 config_files() ->
     filelib:wildcard("config/*sys.config.src").
