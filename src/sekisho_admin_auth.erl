@@ -16,10 +16,7 @@ authorised(Req) ->
         _ -> false
     end.
 
-constant_eq(A, B) when is_binary(A), is_binary(B), byte_size(A) =:= byte_size(B) ->
-    ceq(A, B, 0);
-constant_eq(_, _) ->
-    false.
-
-ceq(<<>>, <<>>, Acc) -> Acc =:= 0;
-ceq(<<X, A/binary>>, <<Y, B/binary>>, Acc) -> ceq(A, B, Acc bor (X bxor Y)).
+%% Hashing first gives equal-length inputs, so the comparison time does not
+%% depend on the length of the expected token.
+constant_eq(A, B) ->
+    crypto:hash_equals(crypto:hash(sha256, A), crypto:hash(sha256, B)).

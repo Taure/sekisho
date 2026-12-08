@@ -209,7 +209,13 @@ invalid_key_rejected(_Config) ->
 admin_requires_token(_Config) ->
     os:unsetenv("SEKISHO_ADMIN_TOKEN"),
     {Code, _} = admin_post("/admin/keys", ~"anything", #{}),
-    ?assertEqual(401, Code).
+    ?assertEqual(401, Code),
+    os:putenv("SEKISHO_ADMIN_TOKEN", "admin-secret"),
+    [
+        ?assertMatch({401, _}, admin_get("/admin/keys", Wrong))
+     || Wrong <- [~"admin-secreT", ~"admin-secret-and-more", ~"admin", ~""]
+    ],
+    ?assertMatch({200, _}, admin_get("/admin/keys", ~"admin-secret")).
 
 admin_issue_via_api(Config) ->
     Base = ?config(stub_base, Config),
