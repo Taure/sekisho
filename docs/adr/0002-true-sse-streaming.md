@@ -4,7 +4,8 @@ Date: 2026-05-29
 
 ## Status
 
-Accepted (v0.1). Refines the streaming decision in
+Superseded by [ADR 0012](0012-chat-lanes-plain-cowboy-handler.md) (how the
+stream is served). Refines the streaming decision in
 [ADR 0001](0001-gateway-security-model.md).
 
 ## Context

@@ -29,3 +29,4 @@ a merged ADR - supersede it.
 | [0009](0009-upstream-retries.md) | Bounded upstream retries with backoff |
 | [0010](0010-rate-limiting.md) | Per-key RPM/TPM rate limiting |
 | [0011](0011-tamper-evident-audit.md) | Tamper-evident audit log and no-body-retention guarantee |
+| [0012](0012-chat-lanes-plain-cowboy-handler.md) | Chat lanes served by a plain Cowboy handler |
