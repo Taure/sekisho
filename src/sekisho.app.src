@@ -13,10 +13,9 @@
         public_key,
         ssl,
         inets,
-        %% minato must start before kura: kura starts its pools at boot.
         minato,
-        kura_postgres,
         kura,
+        kura_postgres,
         nova
     ]},
     {env, []},
