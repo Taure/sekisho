@@ -36,8 +36,8 @@ tokens) in the release config; unpriced models record at cost 0 and are logged
 ```erlang
 {sekisho, [
   {pricing, #{
-    ~"claude-sonnet-4" => #{input => 3000000, output => 15000000,
-                            cache_creation => 3750000, cache_read => 300000}
+    ~"claude-sonnet-5-5" => #{input => 2000000, output => 10000000,
+                              cache_creation => 2500000, cache_read => 100000}
   }}
 ]}
 ```
