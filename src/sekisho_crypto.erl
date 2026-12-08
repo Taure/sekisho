@@ -4,31 +4,37 @@ Authenticated encryption for provider credentials at rest (AES-256-GCM).
 
 The 32-byte master key comes from the `SEKISHO_MASTER_KEY` environment variable,
 base16- or base64-encoded. Ciphertext is stored as `nonce(12) || tag(16) ||
-ciphertext`. Plaintext credentials exist only transiently in memory; this module
-never logs them.
+ciphertext`. The associated data binds a ciphertext to its context: a blob
+decrypts only with the same associated data it was encrypted under. Plaintext
+credentials exist only transiently in memory; this module never logs them.
 """.
 
--export([encrypt/1, decrypt/1, master_key/0]).
+-export([encrypt/2, decrypt/2, master_key/0]).
 
 -define(NONCE_BYTES, 12).
 -define(TAG_BYTES, 16).
 -define(KEY_BYTES, 32).
 
--doc "Encrypt plaintext into `nonce || tag || ciphertext`.".
--spec encrypt(binary()) -> binary().
-encrypt(Plaintext) when is_binary(Plaintext) ->
+-doc "Encrypt plaintext under associated data into `nonce || tag || ciphertext`.".
+-spec encrypt(binary(), binary()) -> binary().
+encrypt(Plaintext, AAD) when is_binary(Plaintext), is_binary(AAD) ->
     Key = master_key(),
     Nonce = crypto:strong_rand_bytes(?NONCE_BYTES),
     {Ciphertext, Tag} = crypto:crypto_one_time_aead(
-        aes_256_gcm, Key, Nonce, Plaintext, <<>>, ?TAG_BYTES, true
+        aes_256_gcm, Key, Nonce, Plaintext, AAD, ?TAG_BYTES, true
     ),
     <<Nonce/binary, Tag/binary, Ciphertext/binary>>.
 
--doc "Decrypt a `nonce || tag || ciphertext` blob. Fails on a bad tag.".
--spec decrypt(binary()) -> binary().
-decrypt(<<Nonce:?NONCE_BYTES/binary, Tag:?TAG_BYTES/binary, Ciphertext/binary>>) ->
+-doc """
+Decrypt a `nonce || tag || ciphertext` blob under associated data. Raises
+`decrypt_failed` on a bad tag or different associated data.
+""".
+-spec decrypt(binary(), binary()) -> binary().
+decrypt(<<Nonce:?NONCE_BYTES/binary, Tag:?TAG_BYTES/binary, Ciphertext/binary>>, AAD) when
+    is_binary(AAD)
+->
     Key = master_key(),
-    case crypto:crypto_one_time_aead(aes_256_gcm, Key, Nonce, Ciphertext, <<>>, Tag, false) of
+    case crypto:crypto_one_time_aead(aes_256_gcm, Key, Nonce, Ciphertext, AAD, Tag, false) of
         error -> error(decrypt_failed);
         Plaintext -> Plaintext
     end.

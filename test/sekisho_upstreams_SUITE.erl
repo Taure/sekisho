@@ -2,6 +2,7 @@
 
 -export([all/0, init_per_suite/1, end_per_suite/1]).
 -export([create_get_resolve_anthropic/1, resolve_openai/1, credential_encrypted_at_rest/1]).
+-export([swapped_base_url_fails/1, moved_credential_fails/1, legacy_rows_rebind/1]).
 
 -include_lib("common_test/include/ct.hrl").
 -include_lib("stdlib/include/assert.hrl").
@@ -9,7 +10,14 @@
 -define(MASTER_KEY, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef").
 
 all() ->
-    [create_get_resolve_anthropic, resolve_openai, credential_encrypted_at_rest].
+    [
+        create_get_resolve_anthropic,
+        resolve_openai,
+        credential_encrypted_at_rest,
+        swapped_base_url_fails,
+        moved_credential_fails,
+        legacy_rows_rebind
+    ].
 
 init_per_suite(Config) ->
     os:putenv("SEKISHO_MASTER_KEY", ?MASTER_KEY),
@@ -60,4 +68,48 @@ credential_encrypted_at_rest(_Config) ->
     {ok, Row} = sekisho_upstreams:get(Id),
     Enc = maps:get(credential_enc, Row),
     ?assertEqual(nomatch, binary:match(Enc, ~"sk-plaintext-secret")),
-    ?assertEqual(~"sk-plaintext-secret", sekisho_crypto:decrypt(Enc)).
+    ?assertEqual(1, maps:get(credential_version, Row)),
+    ?assertError(decrypt_failed, sekisho_crypto:decrypt(Enc, <<>>)).
+
+swapped_base_url_fails(_Config) ->
+    Id = anthropic(~"swap-target"),
+    {ok, _} = sekisho_repo:query(
+        ~"UPDATE sekisho_upstreams SET base_url = 'https://attacker.example' WHERE id = $1", [Id]
+    ),
+    {ok, Row} = sekisho_upstreams:get(Id),
+    ?assertEqual({error, decrypt_failed}, sekisho_upstreams:resolve(Row)).
+
+moved_credential_fails(_Config) ->
+    From = anthropic(~"move-from"),
+    To = anthropic(~"move-to"),
+    {ok, _} = sekisho_repo:query(
+        ~"UPDATE sekisho_upstreams SET credential_enc = (SELECT credential_enc FROM sekisho_upstreams WHERE id = $1) WHERE id = $2",
+        [From, To]
+    ),
+    {ok, Row} = sekisho_upstreams:get(To),
+    ?assertEqual({error, decrypt_failed}, sekisho_upstreams:resolve(Row)).
+
+legacy_rows_rebind(_Config) ->
+    Id = anthropic(~"legacy"),
+    {ok, _} = sekisho_repo:query(
+        ~"UPDATE sekisho_upstreams SET credential_enc = $1, credential_version = 0 WHERE id = $2",
+        [sekisho_crypto:encrypt(~"sk-ant-secret", <<>>), Id]
+    ),
+    {ok, Legacy} = sekisho_upstreams:get(Id),
+    ?assertEqual({error, credential_unbound}, sekisho_upstreams:resolve(Legacy)),
+    ?assertMatch({ok, #{rebound := 1, failed := []}}, sekisho_upstreams:rebind_credentials()),
+    {ok, Bound} = sekisho_upstreams:get(Id),
+    ?assertEqual(1, maps:get(credential_version, Bound)),
+    {ok, #{headers := Headers}} = sekisho_upstreams:resolve(Bound),
+    ?assertEqual(~"sk-ant-secret", proplists:get_value(~"x-api-key", Headers)),
+    ?assertEqual({ok, #{rebound => 0, failed => []}}, sekisho_upstreams:rebind_credentials()).
+
+anthropic(Name) ->
+    {ok, Id} = sekisho_upstreams:create(#{
+        name => Name,
+        format => ~"anthropic",
+        base_url => ~"https://api.anthropic.com",
+        auth_mode => ~"api_key",
+        credential => ~"sk-ant-secret"
+    }),
+    Id.
