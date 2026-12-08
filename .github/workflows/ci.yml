@@ -14,7 +14,7 @@ on:
 
 jobs:
   ci:
-    uses: Taure/erlang-ci/.github/workflows/ci.yml@v2.1.1
+    uses: Taure/erlang-ci/.github/workflows/ci.yml@v2.3.2
     permissions:
       contents: write
       pull-requests: write
@@ -25,13 +25,11 @@ jobs:
       enable-ex-doc: true
       enable-hank: true
       enable-audit: true
-      audit-ignores: 'GHSA-g2wm-735q-3f56'
       enable-coverage: true
       enable-elp-lint: false
       enable-elp-eqwalize: false
-      # SBOM disabled: rebar3_sbom cannot lock the nova {ref, SHA} git dep
-      # ("Locking of git dependency failed"). Re-enable once the fork handles
-      # ref-pinned git deps, or once nova ships a tag we can pin.
+      # SBOM disabled: rebar3_sbom crashes on the root app's atom `{vsn, git}`
+      # (unicode:characters_to_binary(git) in dep_info/4). Every dep is on Hex now.
       enable-sbom: false
       enable-sbom-scan: false
       enable-dependency-submission: true
