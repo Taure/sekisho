@@ -13,7 +13,8 @@ crypto_test_() ->
         ?_test(distinct_nonces()),
         ?_test(tamper_detected()),
         ?_test(aad_mismatch()),
-        ?_test(base64_key())
+        ?_test(base64_key()),
+        ?_test(retired_refuses_empty_aad())
     ]}.
 
 roundtrip() ->
@@ -38,3 +39,14 @@ base64_key() ->
     Raw = crypto:strong_rand_bytes(32),
     os:putenv("SEKISHO_MASTER_KEY", binary_to_list(base64:encode(Raw, #{padding => false}))),
     ?assertEqual(Raw, sekisho_crypto:master_key()).
+
+retired_refuses_empty_aad() ->
+    Legacy = sekisho_crypto:encrypt(~"payload", <<>>),
+    Bound = sekisho_crypto:encrypt(~"payload", ~"upstream-a"),
+    application:set_env(sekisho, legacy_credentials, retired),
+    try
+        ?assertError(legacy_retired, sekisho_crypto:decrypt(Legacy, <<>>)),
+        ?assertEqual(~"payload", sekisho_crypto:decrypt(Bound, ~"upstream-a"))
+    after
+        application:unset_env(sekisho, legacy_credentials)
+    end.

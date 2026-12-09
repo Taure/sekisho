@@ -8,13 +8,14 @@ credential (and minting a GCP token for `gcp_oauth`) transiently.
 The credential is encrypted with the row's id, base URL, format and auth mode as
 associated data (`credential_version` 1), so a ciphertext moved to another row,
 or left in a row whose target was changed, does not decrypt. A row still at
-version 0 (encrypted before the binding) does not resolve until
-`rebind_credentials/0` has run. See ADR 0013.
+version 0 (encrypted before the binding) does not resolve until the operator
+has rebound it: `rebind_credentials/0` lists them, `rebind_credentials/1`
+rebinds the ones approved. See ADR 0013.
 """.
 
 -include_lib("kernel/include/logger.hrl").
 
--export([create/1, get/1, resolve/1, rebind_credentials/0]).
+-export([create/1, get/1, resolve/1, rebind_credentials/0, rebind_credentials/1]).
 
 -define(SCHEMA, sekisho_upstream_schema).
 -define(BOUND, 1).
@@ -95,41 +96,67 @@ resolve(#{id := Id}) ->
     {error, credential_unbound}.
 
 -doc """
-Re-encrypt every version 0 credential under its row's associated data and mark
-it version 1. Run once after upgrading, from a database state you trust: it
-binds whatever target each row holds when it runs. Idempotent: bound rows are
-skipped, and each update applies only to a row still at version 0 with the
-ciphertext that was read.
+Dry run: list every version 0 row with the target it would be bound to. Changes
+nothing. Check each `base_url` before approving it with `rebind_credentials/1`.
 """.
--spec rebind_credentials() -> {ok, #{rebound := non_neg_integer(), failed := [binary()]}}.
+-spec rebind_credentials() -> {ok, [map()]}.
 rebind_credentials() ->
-    Q = kura_query:where(kura_query:from(?SCHEMA), {credential_version, '=', 0}),
-    {ok, Rows} = sekisho_repo:all(Q),
-    Results = [{maps:get(id, Row), rebind(Row)} || Row <- Rows],
-    {ok, #{
-        rebound => length([Id || {Id, ok} <- Results]),
-        failed => [Id || {Id, error} <- Results]
-    }}.
+    {ok, Rows} = sekisho_repo:all(legacy_rows()),
+    {ok, [maps:with([id, name, base_url, format, auth_mode], Row) || Row <- Rows]}.
 
-rebind(#{id := Id, format := Format, base_url := BaseUrl, auth_mode := AuthMode} = Row) ->
-    #{credential_enc := Enc} = Row,
+-doc """
+Rebind the approved version 0 rows: `Approved` maps a row id to the `base_url`
+the operator checked in the dry run. A row is rebound only if it is still
+version 0 with the same ciphertext, `base_url`, `format` and `auth_mode` as when
+it was read, and its `base_url` is the approved one; anything else is refused
+and left as it is. Refuses everything once `{legacy_credentials, retired}` is
+set.
+""".
+-spec rebind_credentials(#{binary() => binary()}) ->
+    {ok, #{rebound := [binary()], refused := [binary()]}} | {error, legacy_retired}.
+rebind_credentials(Approved) when is_map(Approved) ->
+    case sekisho_crypto:legacy_retired() of
+        true ->
+            {error, legacy_retired};
+        false when map_size(Approved) =:= 0 ->
+            {ok, #{rebound => [], refused => []}};
+        false ->
+            Ids = maps:keys(Approved),
+            {ok, Rows} = sekisho_repo:all(kura_query:where(legacy_rows(), {id, in, Ids})),
+            Results = [{Id, rebind(Row, maps:get(Id, Approved))} || #{id := Id} = Row <- Rows],
+            Rebound = [Id || {Id, rebound} <- Results],
+            {ok, #{rebound => Rebound, refused => Ids -- Rebound}}
+    end.
+
+legacy_rows() ->
+    kura_query:where(kura_query:from(?SCHEMA), {credential_version, '=', 0}).
+
+rebind(#{id := Id, base_url := BaseUrl} = Row, BaseUrl) ->
+    #{format := Format, auth_mode := AuthMode, credential_enc := Enc} = Row,
     try sekisho_crypto:decrypt(Enc, <<>>) of
         Cred ->
             Bound = sekisho_crypto:encrypt(Cred, aad(Id, BaseUrl, Format, AuthMode)),
             updated(
+                Id,
                 sekisho_repo:query(
-                    ~"UPDATE sekisho_upstreams SET credential_enc = $1, credential_version = 1, updated_at = now() WHERE id = $2 AND credential_version = 0 AND credential_enc = $3",
-                    [Bound, Id, Enc]
+                    ~"UPDATE sekisho_upstreams SET credential_enc = $1, credential_version = 1, updated_at = now() WHERE id = $2 AND credential_version = 0 AND credential_enc = $3 AND base_url = $4 AND format = $5 AND auth_mode = $6 RETURNING id",
+                    [Bound, Id, Enc, BaseUrl, Format, AuthMode]
                 )
             )
     catch
         error:decrypt_failed ->
             ?LOG_ERROR(#{event => credential_rebind_failed, upstream_id => Id}),
-            error
-    end.
+            refused
+    end;
+rebind(#{id := Id}, _Approved) ->
+    ?LOG_WARNING(#{event => credential_rebind_refused, upstream_id => Id, reason => base_url}),
+    refused.
 
-updated({ok, _}) -> ok;
-updated({error, _}) -> error.
+updated(_Id, {ok, [_]}) ->
+    rebound;
+updated(Id, _Other) ->
+    ?LOG_WARNING(#{event => credential_rebind_refused, upstream_id => Id, reason => changed}),
+    refused.
 
 credential(#{id := Id, format := Format, base_url := BaseUrl, auth_mode := AuthMode} = Row) ->
     #{credential_enc := Enc} = Row,

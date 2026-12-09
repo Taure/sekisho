@@ -2,11 +2,19 @@
 
 -export([all/0, init_per_suite/1, end_per_suite/1]).
 -export([create_get_resolve_anthropic/1, resolve_openai/1, credential_encrypted_at_rest/1]).
--export([swapped_base_url_fails/1, moved_credential_fails/1, legacy_rows_rebind/1]).
+-export([swapped_base_url_fails/1, moved_credential_fails/1]).
+-export([
+    rebind_dry_run_changes_nothing/1,
+    approved_rebind/1,
+    rebind_url_mismatch_refused/1,
+    rebind_race_refused/1,
+    retired_refuses_legacy/1
+]).
 
 -include_lib("common_test/include/ct.hrl").
 -include_lib("stdlib/include/assert.hrl").
 
+-define(URL, ~"https://api.anthropic.com").
 -define(MASTER_KEY, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef").
 
 all() ->
@@ -16,7 +24,11 @@ all() ->
         credential_encrypted_at_rest,
         swapped_base_url_fails,
         moved_credential_fails,
-        legacy_rows_rebind
+        rebind_dry_run_changes_nothing,
+        approved_rebind,
+        rebind_url_mismatch_refused,
+        rebind_race_refused,
+        retired_refuses_legacy
     ].
 
 init_per_suite(Config) ->
@@ -89,20 +101,111 @@ moved_credential_fails(_Config) ->
     {ok, Row} = sekisho_upstreams:get(To),
     ?assertEqual({error, decrypt_failed}, sekisho_upstreams:resolve(Row)).
 
-legacy_rows_rebind(_Config) ->
-    Id = anthropic(~"legacy"),
-    {ok, _} = sekisho_repo:query(
-        ~"UPDATE sekisho_upstreams SET credential_enc = $1, credential_version = 0 WHERE id = $2",
-        [sekisho_crypto:encrypt(~"sk-ant-secret", <<>>), Id]
+rebind_dry_run_changes_nothing(_Config) ->
+    Id = legacy(~"dry-run"),
+    {ok, Before} = sekisho_upstreams:get(Id),
+    {ok, Listed} = sekisho_upstreams:rebind_credentials(),
+    ?assertEqual(
+        [
+            #{
+                id => Id,
+                name => ~"dry-run",
+                base_url => ?URL,
+                format => ~"anthropic",
+                auth_mode => ~"api_key"
+            }
+        ],
+        [Row || #{id := RowId} = Row <- Listed, RowId =:= Id]
     ),
+    ?assertEqual({ok, Before}, sekisho_upstreams:get(Id)).
+
+approved_rebind(_Config) ->
+    Id = legacy(~"approved"),
     {ok, Legacy} = sekisho_upstreams:get(Id),
     ?assertEqual({error, credential_unbound}, sekisho_upstreams:resolve(Legacy)),
-    ?assertMatch({ok, #{rebound := 1, failed := []}}, sekisho_upstreams:rebind_credentials()),
+    ?assertEqual(
+        {ok, #{rebound => [Id], refused => []}},
+        sekisho_upstreams:rebind_credentials(#{Id => ?URL})
+    ),
     {ok, Bound} = sekisho_upstreams:get(Id),
     ?assertEqual(1, maps:get(credential_version, Bound)),
     {ok, #{headers := Headers}} = sekisho_upstreams:resolve(Bound),
     ?assertEqual(~"sk-ant-secret", proplists:get_value(~"x-api-key", Headers)),
-    ?assertEqual({ok, #{rebound => 0, failed => []}}, sekisho_upstreams:rebind_credentials()).
+    ?assertEqual(
+        {ok, #{rebound => [], refused => [Id]}},
+        sekisho_upstreams:rebind_credentials(#{Id => ?URL})
+    ).
+
+rebind_url_mismatch_refused(_Config) ->
+    Id = legacy(~"mismatch"),
+    {ok, _} = sekisho_repo:query(
+        ~"UPDATE sekisho_upstreams SET base_url = 'https://attacker.example' WHERE id = $1", [Id]
+    ),
+    ?assertEqual(
+        {ok, #{rebound => [], refused => [Id]}},
+        sekisho_upstreams:rebind_credentials(#{Id => ?URL})
+    ),
+    {ok, Row} = sekisho_upstreams:get(Id),
+    ?assertEqual(0, maps:get(credential_version, Row)).
+
+rebind_race_refused(_Config) ->
+    Id = legacy(~"race"),
+    Self = self(),
+    Other = sekisho_crypto:encrypt(~"sk-other", <<>>),
+    Writer = spawn_link(fun() ->
+        sekisho_repo:transaction(fun() ->
+            {ok, _} = sekisho_repo:query(
+                ~"UPDATE sekisho_upstreams SET credential_enc = $1 WHERE id = $2", [Other, Id]
+            ),
+            Self ! {self(), locked},
+            receive
+                commit -> ok
+            end
+        end),
+        Self ! {self(), committed}
+    end),
+    receive
+        {Writer, locked} -> ok
+    end,
+    Rebinder = spawn_link(fun() ->
+        Self ! {self(), sekisho_upstreams:rebind_credentials(#{Id => ?URL})}
+    end),
+    %% the rebind has read the old ciphertext and now waits on the row lock
+    timer:sleep(300),
+    Writer ! commit,
+    receive
+        {Writer, committed} -> ok
+    end,
+    receive
+        {Rebinder, Result} ->
+            ?assertEqual({ok, #{rebound => [], refused => [Id]}}, Result)
+    end,
+    {ok, Row} = sekisho_upstreams:get(Id),
+    ?assertEqual(0, maps:get(credential_version, Row)),
+    ?assertEqual(Other, maps:get(credential_enc, Row)).
+
+retired_refuses_legacy(_Config) ->
+    Id = legacy(~"retired"),
+    {ok, #{credential_enc := Enc}} = sekisho_upstreams:get(Id),
+    application:set_env(sekisho, legacy_credentials, retired),
+    try
+        ?assertEqual(
+            {error, legacy_retired}, sekisho_upstreams:rebind_credentials(#{Id => ?URL})
+        ),
+        ?assertError(legacy_retired, sekisho_crypto:decrypt(Enc, <<>>))
+    after
+        application:unset_env(sekisho, legacy_credentials)
+    end,
+    {ok, Row} = sekisho_upstreams:get(Id),
+    ?assertEqual(0, maps:get(credential_version, Row)).
+
+legacy(Name) ->
+    Id = anthropic(Name),
+    {ok, _} = sekisho_repo:query(
+        ~"UPDATE sekisho_upstreams SET credential_enc = $1, credential_version = 0 WHERE id = $2",
+        [sekisho_crypto:encrypt(~"sk-ant-secret", <<>>), Id]
+    ),
+    Id.
 
 anthropic(Name) ->
     {ok, Id} = sekisho_upstreams:create(#{
