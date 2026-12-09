@@ -169,3 +169,44 @@ upstream_error_masked_when_enabled_test() ->
     after
         application:unset_env(sekisho, mask_upstream_errors)
     end.
+
+%% --- reason_tag ---
+
+reason_tag_test() ->
+    ?assertEqual(timeout, sekisho_gateway:reason_tag(timeout)),
+    ?assertEqual(badmatch, sekisho_gateway:reason_tag({badmatch, {more, ~"secret", #{}}})),
+    ?assertEqual(other, sekisho_gateway:reason_tag(~"Bearer sk-sekisho-x")),
+    ?assertEqual(other, sekisho_gateway:reason_tag({})),
+    ?assertEqual(other, sekisho_gateway:reason_tag([badarg])).
+
+%% --- partial_usage ---
+
+-define(START,
+    ~"data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":11,\"output_tokens\":1}}}\n\n"
+).
+-define(DELTA, ~"data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":7}}\n\n").
+
+partial_anthropic_charges_max_tokens_test() ->
+    Usage = sekisho_gateway:partial_usage(~"anthropic", #{~"max_tokens" => 100}, ?START),
+    ?assertMatch(#{input := 11, output := 100}, Usage).
+
+partial_anthropic_reported_output_kept_test() ->
+    Acc = <<?START/binary, ?DELTA/binary>>,
+    Usage = sekisho_gateway:partial_usage(~"anthropic", #{~"max_tokens" => 100}, Acc),
+    ?assertMatch(#{input := 11, output := 7}, Usage).
+
+partial_nothing_seen_estimates_test() ->
+    Body = #{~"model" => ~"gemini", ~"messages" => [], ~"max_completion_tokens" => 50},
+    Usage = sekisho_gateway:partial_usage(~"openai", Body, <<>>),
+    ?assertEqual(iolist_size(json:encode(Body)) div 4, maps:get(input, Usage)),
+    ?assertEqual(50, maps:get(output, Usage)).
+
+partial_no_max_tokens_uses_relayed_bytes_test() ->
+    Acc = ~"data: {\"choices\":[{\"delta\":{\"content\":\"hello there\"}}]}\n\n",
+    Usage = sekisho_gateway:partial_usage(~"openai", #{~"model" => ~"gemini"}, Acc),
+    ?assertEqual(byte_size(Acc) div 4, maps:get(output, Usage)).
+
+partial_openai_usage_reported_test() ->
+    Acc = ~"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":13,\"completion_tokens\":5}}\n\n",
+    Usage = sekisho_gateway:partial_usage(~"openai", #{~"max_tokens" => 100}, Acc),
+    ?assertMatch(#{input := 13, output := 5}, Usage).

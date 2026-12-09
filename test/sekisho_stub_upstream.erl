@@ -8,7 +8,7 @@ init(Req0, State) ->
     Path = cowboy_req:path(Req1),
     Req =
         case is_stream(Body) of
-            true -> stream_sse(Path, Req1);
+            true -> stream_sse(Path, slow_key(Body), Req1);
             false -> json_reply(Path, Body, Req1)
         end,
     {ok, Req, State}.
@@ -46,6 +46,14 @@ json_reply(~"/embeddings", _Body, Req) ->
 json_reply(_Path, _Body, Req) ->
     cowboy_req:reply(200, json_ct(), ~"{}", Req).
 
+slow_key(Body) ->
+    try json:decode(Body) of
+        #{~"sekisho_test_slow_key" := Key} -> Key;
+        _ -> undefined
+    catch
+        _:_ -> undefined
+    end.
+
 wants_cache(Body) ->
     try json:decode(Body) of
         #{~"sekisho_test_cache" := true} -> true;
@@ -69,13 +77,36 @@ transient_fail(Body) ->
         _:_ -> false
     end.
 
-stream_sse(Path, Req0) ->
+stream_sse(Path, SlowKey, Req0) ->
     Req = cowboy_req:stream_reply(200, #{~"content-type" => ~"text/event-stream"}, Req0),
     %% two chunks, to exercise the gateway's chunk relay loop
     {Head, Tail} = sse(Path),
     ok = cowboy_req:stream_body(Head, nofin, Req),
+    hold(SlowKey, Req),
     ok = cowboy_req:stream_body(Tail, fin, Req),
     Req.
+
+%% A slow stream keeps sending pings, as a provider still generating would, and
+%% records when the gateway closes the upstream connection. The pings also
+%% matter because httpc holds back a chunk that arrives in the same packet as
+%% the headers until the next packet.
+hold(undefined, _Req) ->
+    ok;
+hold(Key, Req) ->
+    _ = process_flag(trap_exit, true),
+    ping(Key, Req, 100).
+
+ping(_Key, _Req, 0) ->
+    ok;
+ping(Key, Req, N) ->
+    receive
+        {'EXIT', _, Why} ->
+            ets:insert(sekisho_stub_state, {{closed, Key}, true}),
+            exit(Why)
+    after 100 ->
+        ok = cowboy_req:stream_body(~"event: ping\ndata: {\"type\":\"ping\"}\n\n", nofin, Req),
+        ping(Key, Req, N - 1)
+    end.
 
 sse(~"/v1/messages") ->
     {

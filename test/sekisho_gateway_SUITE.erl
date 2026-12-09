@@ -28,7 +28,14 @@
     audit_chain_verifies/1,
     audit_chain_detects_tamper/1,
     no_body_bytes_reach_ledger_or_audit/1,
-    stream_keeps_connection/1
+    stream_keeps_connection/1,
+    oversized_body_not_logged/1,
+    unauthenticated_body_not_read/1,
+    disconnect_accounts_and_cancels/1,
+    killed_stream_still_accounted/1,
+    accounting_failure_still_limits/1,
+    long_model_rejected/1,
+    lane_get_not_allowed/1
 ]).
 -export([log/2]).
 
@@ -66,7 +73,14 @@ all() ->
         audit_chain_verifies,
         audit_chain_detects_tamper,
         no_body_bytes_reach_ledger_or_audit,
-        stream_keeps_connection
+        stream_keeps_connection,
+        oversized_body_not_logged,
+        unauthenticated_body_not_read,
+        disconnect_accounts_and_cancels,
+        killed_stream_still_accounted,
+        accounting_failure_still_limits,
+        long_model_rejected,
+        lane_get_not_allowed
     ].
 
 init_per_suite(Config) ->
@@ -651,6 +665,225 @@ stream_keeps_connection(Config) ->
         logger:remove_handler(key_capture)
     end.
 
+oversized_body_not_logged(Config) ->
+    Base = ?config(stub_base, Config),
+    {ok, UpId} = sekisho_upstreams:create(#{
+        name => ~"stub-big",
+        format => ~"anthropic",
+        base_url => Base,
+        auth_mode => ~"api_key",
+        credential => ~"sk-stub"
+    }),
+    {ok, #{token := Token}} = sekisho_keys:issue(~"team-big", UpId, infinity),
+    Prev = application:get_env(sekisho, max_body_bytes),
+    application:set_env(sekisho, max_body_bytes, 8_000_000),
+    ok = logger:add_handler(key_capture, ?MODULE, #{config => #{pid => self()}}),
+    try
+        Resp = raw_post(~"/anthropic/v1/messages", Token, binary:copy(~"a", 9_000_000)),
+        ?assertMatch(<<"HTTP/1.1 413", _/binary>>, Resp),
+        ?assertEqual([], [E || E <- logged(), contains_marker(E, Token)])
+    after
+        logger:remove_handler(key_capture),
+        restore_env(max_body_bytes, Prev)
+    end.
+
+unauthenticated_body_not_read(_Config) ->
+    Marker = ~"sk-sekisho-UNAUTH-MARKER-5e1d",
+    ok = logger:add_handler(key_capture, ?MODULE, #{config => #{pid => self()}}),
+    try
+        Resp = raw_post(~"/anthropic/v1/messages", Marker, binary:copy(~"a", 9_000_000)),
+        ?assertMatch(<<"HTTP/1.1 401", _/binary>>, Resp),
+        ?assertEqual(
+            [],
+            [E || E <- logged(), contains_marker(E, Marker) orelse maps:get(level, E) =:= error]
+        )
+    after
+        logger:remove_handler(key_capture)
+    end.
+
+disconnect_accounts_and_cancels(Config) ->
+    Base = ?config(stub_base, Config),
+    {ok, UpId} = sekisho_upstreams:create(#{
+        name => ~"stub-disconnect",
+        format => ~"anthropic",
+        base_url => Base,
+        auth_mode => ~"api_key",
+        credential => ~"sk-stub"
+    }),
+    {ok, #{id := KeyId, token := Token}} = sekisho_keys:issue(~"team-dc", UpId, infinity),
+    Body = iolist_to_binary(
+        json:encode(#{
+            ~"model" => ~"claude",
+            ~"messages" => [],
+            ~"stream" => true,
+            ~"max_tokens" => 100,
+            ~"sekisho_test_slow_key" => ~"dc"
+        })
+    ),
+    {ok, Sock} = gen_tcp:connect("127.0.0.1", 8080, [binary, {active, false}]),
+    ok = gen_tcp:send(Sock, request(~"/anthropic/v1/messages", Token, Body)),
+    First = recv_until(Sock, ~"message_start", <<>>),
+    ?assertMatch(<<"HTTP/1.1 200", _/binary>>, First),
+    ok = gen_tcp:close(Sock),
+    [Row] = wait_for(fun() -> ledger_rows(KeyId) end),
+    %% input from message_start, output unknown so charged as max_tokens
+    ?assertEqual(11, maps:get(input_tokens, Row)),
+    ?assertEqual(100, maps:get(output_tokens, Row)),
+    {ok, Key} = sekisho_upstreams_get_key(KeyId),
+    ?assertEqual(111, maps:get(spent_tokens, Key)),
+    ?assertMatch([_], wait_for(fun() -> ets:lookup(sekisho_stub_state, {closed, ~"dc"}) end)).
+
+killed_stream_still_accounted(Config) ->
+    Base = ?config(stub_base, Config),
+    {ok, UpId} = sekisho_upstreams:create(#{
+        name => ~"stub-killed",
+        format => ~"anthropic",
+        base_url => Base,
+        auth_mode => ~"api_key",
+        credential => ~"sk-stub"
+    }),
+    {ok, #{id := KeyId, token := Token}} = sekisho_keys:issue(~"team-kill", UpId, infinity),
+    BodyMap = #{
+        ~"model" => ~"claude",
+        ~"messages" => [],
+        ~"stream" => true,
+        ~"max_tokens" => 100,
+        ~"sekisho_test_slow_key" => ~"kill"
+    },
+    {ok, Sock} = gen_tcp:connect("127.0.0.1", 8080, [binary, {active, false}]),
+    try
+        Body = iolist_to_binary(json:encode(BodyMap)),
+        ok = gen_tcp:send(Sock, request(~"/anthropic/v1/messages", Token, Body)),
+        _ = recv_until(Sock, ~"message_start", <<>>),
+        %% what Cowboy does to a request process stuck waiting for a data ack
+        [Pid] = streaming(),
+        exit(Pid, kill),
+        [Row] = wait_for(fun() -> ledger_rows(KeyId) end),
+        %% nothing the stream reported survives the kill: input is estimated
+        ?assertEqual(byte_size(Body) div 4, maps:get(input_tokens, Row)),
+        ?assertEqual(100, maps:get(output_tokens, Row)),
+        ?assertMatch(
+            [_], wait_for(fun() -> ets:lookup(sekisho_stub_state, {closed, ~"kill"}) end)
+        )
+    after
+        gen_tcp:close(Sock)
+    end.
+
+streaming() ->
+    [
+        P
+     || P <- processes(),
+        {dictionary, D} <- [process_info(P, dictionary)],
+        proplists:get_value(sekisho_streamed, D) =:= true
+    ].
+
+accounting_failure_still_limits(Config) ->
+    Base = ?config(stub_base, Config),
+    {ok, UpId} = sekisho_upstreams:create(#{
+        name => ~"stub-acct-fail",
+        format => ~"anthropic",
+        base_url => Base,
+        auth_mode => ~"api_key",
+        credential => ~"sk-stub"
+    }),
+    {ok, #{id := KeyId, token := Token}} =
+        sekisho_keys:issue(~"team-af", UpId, infinity, #{tpm_limit => 10}),
+    {ok, _} = sekisho_repo:query(
+        ~"ALTER TABLE sekisho_usage_ledger ADD CONSTRAINT ct_reject_af CHECK (team <> 'team-af')",
+        []
+    ),
+    try
+        {C1, _} = post("/anthropic/v1/messages", Token, #{
+            ~"model" => ~"claude", ~"messages" => []
+        }),
+        ?assertEqual(200, C1)
+    after
+        {ok, _} = sekisho_repo:query(
+            ~"ALTER TABLE sekisho_usage_ledger DROP CONSTRAINT ct_reject_af", []
+        )
+    end,
+    ?assertEqual([], ledger_rows(KeyId)),
+    %% tpm 10: the 18 tokens of the failed-to-record request still fill the window
+    {C2, _} = post("/anthropic/v1/messages", Token, #{~"model" => ~"claude", ~"messages" => []}),
+    ?assertEqual(429, C2),
+    {ok, AuditRows} = sekisho_repo:all(kura_query:from(sekisho_audit_schema)),
+    ?assertMatch(
+        [_],
+        [
+            R
+         || #{event := ~"accounting_failed", virtual_key_id := Id} = R <- AuditRows, Id =:= KeyId
+        ]
+    ).
+
+long_model_rejected(Config) ->
+    Base = ?config(stub_base, Config),
+    {ok, UpId} = sekisho_upstreams:create(#{
+        name => ~"stub-long-model",
+        format => ~"anthropic",
+        base_url => Base,
+        auth_mode => ~"api_key",
+        credential => ~"sk-stub"
+    }),
+    {ok, #{id := KeyId, token := Token}} = sekisho_keys:issue(~"team-lm", UpId, infinity),
+    {Code, Resp} = post("/anthropic/v1/messages", Token, #{
+        ~"model" => binary:copy(~"m", 256), ~"messages" => []
+    }),
+    ?assertEqual(400, Code),
+    ?assertEqual(#{~"error" => ~"invalid model"}, json:decode(Resp)),
+    ?assertEqual([], ledger_rows(KeyId)).
+
+lane_get_not_allowed(_Config) ->
+    [
+        begin
+            {ok, Sock} = gen_tcp:connect("127.0.0.1", 8080, [binary, {active, false}]),
+            ok = gen_tcp:send(Sock, [~"GET ", Path, ~" HTTP/1.1\r\nhost: localhost\r\n\r\n"]),
+            Resp = recv_until(Sock, ~"\r\n\r\n", <<>>),
+            ok = gen_tcp:close(Sock),
+            ?assertMatch(<<"HTTP/1.1 405", _/binary>>, Resp),
+            ?assertNotEqual(nomatch, binary:match(Resp, ~"allow: POST"))
+        end
+     || Path <- [~"/anthropic/v1/messages", ~"/openai/v1/chat/completions"]
+    ].
+
+raw_post(Path, Token, Body) ->
+    {ok, Sock} = gen_tcp:connect("127.0.0.1", 8080, [binary, {active, false}]),
+    Sender = spawn(fun() -> gen_tcp:send(Sock, request(Path, Token, Body)) end),
+    try
+        recv_until(Sock, ~"\r\n\r\n", <<>>)
+    after
+        exit(Sender, kill),
+        gen_tcp:close(Sock)
+    end.
+
+request(Path, Token, Body) ->
+    [
+        ~"POST ",
+        Path,
+        ~" HTTP/1.1\r\nhost: localhost\r\nauthorization: Bearer ",
+        Token,
+        ~"\r\ncontent-type: application/json\r\ncontent-length: ",
+        integer_to_binary(byte_size(Body)),
+        ~"\r\n\r\n",
+        Body
+    ].
+
+wait_for(Fun) ->
+    wait_for(Fun, 50).
+
+wait_for(Fun, 0) ->
+    Fun();
+wait_for(Fun, N) ->
+    case Fun() of
+        [] ->
+            timer:sleep(100),
+            wait_for(Fun, N - 1);
+        Found ->
+            Found
+    end.
+
+restore_env(Key, {ok, V}) -> application:set_env(sekisho, Key, V);
+restore_env(Key, undefined) -> application:unset_env(sekisho, Key).
+
 log(Event, #{config := #{pid := Pid}}) ->
     Pid ! {logged, Event}.
 
@@ -663,7 +896,7 @@ logged() ->
 recv_until(Sock, End, Acc) ->
     case binary:match(Acc, End) of
         nomatch ->
-            {ok, Data} = gen_tcp:recv(Sock, 0, 5000),
+            {ok, <<Data/binary>>} = gen_tcp:recv(Sock, 0, 5000),
             recv_until(Sock, End, <<Acc/binary, Data/binary>>);
         _ ->
             Acc
