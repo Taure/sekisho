@@ -55,7 +55,8 @@ paths gets a 405 with `allow: POST`.
   the idle timeout. The embeddings lane goes through the same `forward/3`. A
   `model` that is not a string or is longer than the ledger column (255 bytes)
   is refused with a 400, and so is a `stream_options` that is neither an object
-  nor `null`.
+  nor `null`, a `stream` that is not a boolean, and an `n` that is not an
+  integer from 1 to 128.
 - The request process caps its own heap at 16 Mi words (128 MiB) before it
   reads the body (`max_heap_size` with `kill => true`). 32 MiB of dense JSON
   such as `[0,0,0,...]` decodes to about 2 GB of terms; the cap kills the
@@ -68,28 +69,48 @@ paths gets a 405 with `allow: POST`.
   requires `max_tokens`; on the OpenAI lane, when neither
   `max_completion_tokens` nor `max_tokens` is a positive integer, the gateway
   sets `max_completion_tokens` to `default_max_output_tokens` (default 4096).
-  The cap is what an abandoned stream is charged, so it must exist.
-- If the client disconnects mid-stream, Cowboy shuts the request process down.
-  The process traps exits while it streams: on the exit it cancels the upstream
-  request, accounts the partial usage, and exits with the same reason. Counters
-  the stream already reported are charged as-is. An unreported output count is
-  charged as the request's output cap (the larger of `max_tokens` and
-  `max_completion_tokens` when both are set), else as the relayed bytes divided
-  by four or `default_max_output_tokens`, whichever is larger; an unreported
+  The cap is what an abandoned stream is charged, so it must exist. A request
+  for `n` choices can generate `n` times the cap, so every output estimate
+  below is multiplied by `n`.
+- The stream body is never kept. The request process holds a running usage
+  state, updated from each chunk as it is relayed: the counters seen so far,
+  the bytes relayed, and the unterminated last line. Only complete `data:`
+  lines that mention `"usage"` are decoded (Anthropic `message_start` and
+  `message_delta`, OpenAI chunks), and they are decoded with every array and
+  float discarded, so logprobs and content never become terms. A line longer
+  than 1 MiB is skipped, not decoded. Before this, the whole body was
+  accumulated and decoded at the end, and a long stream with `top_logprobs`
+  decoded past the heap cap: the process was killed after releasing its guard
+  and the finished stream was charged nothing.
+- Every stream, finished or not, is charged the same way. Counters the stream
+  reported are charged as-is. An unreported output count is charged as the
+  request's output cap (the larger of `max_tokens` and `max_completion_tokens`
+  when both are set), else as the relayed bytes divided by four or
+  `default_max_output_tokens`, whichever is larger, times `n`; an unreported
   input count as the request body's bytes divided by four. Both fallbacks
-  overestimate on purpose, so disconnecting is never cheaper than finishing.
+  overestimate on purpose, so disconnecting, or an upstream that omits its
+  usage chunk, is never cheaper than a stream that reports it.
+- If the client disconnects mid-stream, Cowboy shuts the request process down.
+  The process traps exits from before it sends the upstream request: on the
+  exit it cancels the upstream request, charges the usage so far, and exits
+  with the same reason. Trapping before the request, not after, means a
+  shutdown that arrives while the request is being sent is still seen.
 - A client that stops reading and then closes leaves the request process
   blocked in `cowboy_req:stream_body/3`, waiting for an acknowledgement that
   never comes; it never sees the exit and Cowboy kills it after
-  `shutdown_timeout`. A guard process, spawned unlinked when the stream starts,
-  monitors it. If the request process dies before it has settled, the guard
-  cancels the upstream request and charges an estimate computed before the
-  stream began: the request body's bytes divided by four as input and the
-  output cap as output. The guard holds the key row, the model and that
-  estimate, never the request body or the upstream credential. A request
-  process that settles releases the guard first and then writes, so a process
-  killed mid-write is never charged twice; the cost is that one killed in that
-  window is not charged at all.
+  `shutdown_timeout`. A guard process, spawned unlinked once the upstream
+  request is sent, monitors it, and is the only writer of the stream's usage.
+  The request process never writes: it sends `{self(), usage, Usage}` to the
+  guard and waits (up to 30 s) for the guard to finish, so usage is still
+  durable before `fin`. If the guard gets the request process's `'DOWN'`
+  first, it cancels the upstream request and charges an estimate computed
+  before the stream began: the request body's bytes divided by four as input
+  and the output cap times `n` as output. Messages between two processes
+  arrive in order, so usage sent just before a kill is seen before the
+  `'DOWN'`. There is no window in which a stream is charged twice or not at
+  all. An upstream error status before the stream starts releases the guard
+  without a charge. The guard holds the key row, the model and that estimate,
+  never the request body or the upstream credential.
 - The guard does not receive the upstream chunks itself (httpc `{stream, Pid}`
   pointed at the guard, which would forward them). That would let it charge the
   output actually generated rather than the cap, but it adds a hop to every
@@ -100,6 +121,16 @@ paths gets a 405 with `allow: POST`.
   disconnects kills the request process but not the worker, so a 200 from the
   upstream is still charged. The request process waits for the worker's result,
   and answers 502 if the worker dies.
+- The worker reads usage from a 200 without decoding the response: a usage-only
+  decode (OTP `json:decode/3` with array and float decoders that discard) runs
+  in its own process under the same heap cap. A 2048 x 1536 embeddings response
+  decoded whole passes the cap, which killed the worker: the client got a 502
+  and nothing was charged. The response is relayed to the client as the raw
+  binary either way. A 200 whose usage cannot be read (not JSON, over the cap
+  even without its arrays, or no usage counters) is charged the estimate (the
+  request body's bytes divided by four, plus the output cap times `n` for chat;
+  embeddings have no output) and written to the audit log as
+  `usage_estimated`.
 - Accounting adds the tokens to the rate-limit window first (ETS, cannot fail
   on the database), then records the ledger row. A ledger failure is logged
   and written to the audit log as `accounting_failed` with the token counts, so
@@ -137,3 +168,7 @@ entry can go.
   charged more than the same request would have cost had it finished early.
 - httpc holds back a response chunk that arrives in the same packet as the
   upstream's headers until the next packet arrives.
+- A finished stream or a 200 that reports no usage is charged the estimate, not
+  zero. An upstream that never reports usage is overcharged for every request.
+- A usage line over 1 MiB is skipped, so its counters fall back to the
+  estimate. No provider sends one.
