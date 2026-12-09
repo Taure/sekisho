@@ -12,6 +12,10 @@ prod_requires_tls_and_scram_test() ->
     ?assertEqual("${SEKISHO_DB_CA_FILE}", proplists:get_value(cacertfile, Ssl)),
     ?assertNot(lists:member({verify, verify_none}, Ssl)).
 
+prod_tls_reaches_driver_test() ->
+    {ok, Conn} = kura_pool_minato:connection(repo("config/prod_sys.config.src")),
+    ?assertMatch(#{ssl := true, channel_binding := require, auth := [scram_sha_256]}, Conn).
+
 dev_stays_local_test() ->
     ?assertNot(maps:is_key(ssl, repo("config/dev_sys.config.src"))).
 
