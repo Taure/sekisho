@@ -3,6 +3,7 @@
 -export([all/0, init_per_suite/1, end_per_suite/1]).
 -export([create_get_resolve_anthropic/1, resolve_openai/1, credential_encrypted_at_rest/1]).
 -export([swapped_base_url_fails/1, moved_credential_fails/1]).
+-export([create_refuses_unsafe_url/1, create_accepts_safe_url/1, rebind_unsafe_url_refused/1]).
 -export([
     rebind_dry_run_changes_nothing/1,
     approved_rebind/1,
@@ -24,6 +25,9 @@ all() ->
         credential_encrypted_at_rest,
         swapped_base_url_fails,
         moved_credential_fails,
+        create_refuses_unsafe_url,
+        create_accepts_safe_url,
+        rebind_unsafe_url_refused,
         rebind_dry_run_changes_nothing,
         approved_rebind,
         rebind_url_mismatch_refused,
@@ -101,6 +105,52 @@ moved_credential_fails(_Config) ->
     {ok, Row} = sekisho_upstreams:get(To),
     ?assertEqual({error, decrypt_failed}, sekisho_upstreams:resolve(Row)).
 
+create_refuses_unsafe_url(_Config) ->
+    [
+        ?assertEqual({error, invalid_base_url}, create(Url))
+     || Url <- [
+            ~"https://api.anthropic.com@evil.example",
+            ~"https://user:pass@api.anthropic.com",
+            ~"http://api.anthropic.com",
+            ~"http://10.0.0.1:8000",
+            ~"ftp://api.anthropic.com",
+            ~"https://",
+            ~"https:///v1",
+            ~"api.anthropic.com",
+            ~""
+        ]
+    ].
+
+create_accepts_safe_url(_Config) ->
+    [
+        ?assertMatch({ok, _}, create(Url))
+     || Url <- [
+            ~"HTTPS://api.anthropic.com",
+            ~"https://generativelanguage.googleapis.com/v1beta/openai",
+            ~"http://127.0.0.1:11434/v1",
+            ~"http://localhost:8000",
+            ~"http://[::1]:8000"
+        ]
+    ].
+
+rebind_unsafe_url_refused(_Config) ->
+    Unsafe = ~"https://api.anthropic.com@evil.example",
+    Id = legacy(~"userinfo"),
+    {ok, _} = sekisho_repo:query(
+        ~"UPDATE sekisho_upstreams SET base_url = $1 WHERE id = $2", [Unsafe, Id]
+    ),
+    {ok, Listed} = sekisho_upstreams:rebind_credentials(),
+    ?assertMatch(
+        [#{host := ~"evil.example", base_url_ok := false}],
+        [Row || #{id := RowId} = Row <- Listed, RowId =:= Id]
+    ),
+    ?assertEqual(
+        {ok, #{rebound => [], refused => [Id]}},
+        sekisho_upstreams:rebind_credentials(#{Id => Unsafe})
+    ),
+    {ok, Row} = sekisho_upstreams:get(Id),
+    ?assertEqual(0, maps:get(credential_version, Row)).
+
 rebind_dry_run_changes_nothing(_Config) ->
     Id = legacy(~"dry-run"),
     {ok, Before} = sekisho_upstreams:get(Id),
@@ -111,6 +161,8 @@ rebind_dry_run_changes_nothing(_Config) ->
                 id => Id,
                 name => ~"dry-run",
                 base_url => ?URL,
+                host => ~"api.anthropic.com",
+                base_url_ok => true,
                 format => ~"anthropic",
                 auth_mode => ~"api_key"
             }
@@ -206,6 +258,15 @@ legacy(Name) ->
         [sekisho_crypto:encrypt(~"sk-ant-secret", <<>>), Id]
     ),
     Id.
+
+create(Url) ->
+    sekisho_upstreams:create(#{
+        name => ~"url-check",
+        format => ~"anthropic",
+        base_url => Url,
+        auth_mode => ~"api_key",
+        credential => ~"sk-ant-secret"
+    }).
 
 anthropic(Name) ->
     {ok, Id} = sekisho_upstreams:create(#{

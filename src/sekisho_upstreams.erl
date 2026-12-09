@@ -11,6 +11,10 @@ or left in a row whose target was changed, does not decrypt. A row still at
 version 0 (encrypted before the binding) does not resolve until the operator
 has rebound it: `rebind_credentials/0` lists them, `rebind_credentials/1`
 rebinds the ones approved. See ADR 0013.
+
+A `base_url` must be `https` with a host and no userinfo; plain `http` is
+accepted only to a loopback host. `create/1` and `rebind_credentials/1` refuse
+anything else.
 """.
 
 -include_lib("kernel/include/logger.hrl").
@@ -35,9 +39,18 @@ rebinds the ones approved. See ADR 0013.
     headers := [{binary(), binary()}]
 }.
 
--doc "Create an upstream, encrypting its credential at rest. Returns the id.".
+-doc """
+Create an upstream, encrypting its credential at rest. Returns the id, or
+`{error, invalid_base_url}` for a `base_url` that is not a safe target.
+""".
 -spec create(spec()) -> {ok, binary()} | {error, term()}.
-create(#{
+create(#{base_url := BaseUrl} = Spec) ->
+    case url_host(BaseUrl) of
+        {ok, _Host} -> insert(Spec);
+        {error, _} = Err -> Err
+    end.
+
+insert(#{
     name := Name, format := Format, base_url := BaseUrl, auth_mode := AuthMode, credential := Cred
 }) ->
     Id = binary:encode_hex(crypto:strong_rand_bytes(16), lowercase),
@@ -91,25 +104,26 @@ resolve(#{credential_version := ?BOUND} = Row) ->
         {ok, Cred} -> target(Id, Format, BaseUrl, AuthMode, Cred);
         {error, _} = Err -> Err
     end;
-resolve(#{id := Id}) ->
-    ?LOG_ERROR(#{event => credential_unbound, upstream_id => Id}),
+resolve(#{}) ->
     {error, credential_unbound}.
 
 -doc """
 Dry run: list every version 0 row with the target it would be bound to. Changes
-nothing. Check each `base_url` before approving it with `rebind_credentials/1`.
+nothing. `host` is the host the credential would be sent to, as parsed from
+`base_url`, and `base_url_ok` is `false` for a `base_url` that
+`rebind_credentials/1` will refuse. Check each `host` before approving the row.
 """.
 -spec rebind_credentials() -> {ok, [map()]}.
 rebind_credentials() ->
     {ok, Rows} = sekisho_repo:all(legacy_rows()),
-    {ok, [maps:with([id, name, base_url, format, auth_mode], Row) || Row <- Rows]}.
+    {ok, [listed(Row) || Row <- Rows]}.
 
 -doc """
 Rebind the approved version 0 rows: `Approved` maps a row id to the `base_url`
 the operator checked in the dry run. A row is rebound only if it is still
 version 0 with the same ciphertext, `base_url`, `format` and `auth_mode` as when
-it was read, and its `base_url` is the approved one; anything else is refused
-and left as it is. Refuses everything once `{legacy_credentials, retired}` is
+it was read, and its `base_url` is the approved one and a safe target (see
+`create/1`); anything else is refused and left as it is. Refuses everything once `{legacy_credentials, retired}` is
 set.
 """.
 -spec rebind_credentials(#{binary() => binary()}) ->
@@ -128,10 +142,30 @@ rebind_credentials(Approved) when is_map(Approved) ->
             {ok, #{rebound => Rebound, refused => Ids -- Rebound}}
     end.
 
+listed(#{base_url := BaseUrl} = Row) ->
+    Listed = maps:with([id, name, base_url, format, auth_mode], Row),
+    Listed#{
+        host => parsed_host(BaseUrl), base_url_ok => url_host(BaseUrl) =/= {error, invalid_base_url}
+    }.
+
 legacy_rows() ->
     kura_query:where(kura_query:from(?SCHEMA), {credential_version, '=', 0}).
 
 rebind(#{id := Id, base_url := BaseUrl} = Row, BaseUrl) ->
+    case url_host(BaseUrl) of
+        {ok, _Host} ->
+            rebind_approved(Row);
+        {error, _} ->
+            ?LOG_WARNING(#{
+                event => credential_rebind_refused, upstream_id => Id, reason => invalid_base_url
+            }),
+            refused
+    end;
+rebind(#{id := Id}, _Approved) ->
+    ?LOG_WARNING(#{event => credential_rebind_refused, upstream_id => Id, reason => base_url}),
+    refused.
+
+rebind_approved(#{id := Id, base_url := BaseUrl} = Row) ->
     #{format := Format, auth_mode := AuthMode, credential_enc := Enc} = Row,
     try sekisho_crypto:decrypt(Enc, <<>>) of
         Cred ->
@@ -147,10 +181,7 @@ rebind(#{id := Id, base_url := BaseUrl} = Row, BaseUrl) ->
         error:decrypt_failed ->
             ?LOG_ERROR(#{event => credential_rebind_failed, upstream_id => Id}),
             refused
-    end;
-rebind(#{id := Id}, _Approved) ->
-    ?LOG_WARNING(#{event => credential_rebind_refused, upstream_id => Id, reason => base_url}),
-    refused.
+    end.
 
 updated(_Id, {ok, [_]}) ->
     rebound;
@@ -177,6 +208,45 @@ target(Id, Format, BaseUrl, AuthMode, Cred) ->
         {error, _} = Err ->
             Err
     end.
+
+url_host(Url) when is_binary(Url) ->
+    case uri_string:parse(Url) of
+        #{userinfo := _} ->
+            {error, invalid_base_url};
+        #{scheme := Scheme, host := Host} when Host =/= <<>> ->
+            scheme(string:lowercase(Scheme), Host);
+        _ ->
+            {error, invalid_base_url}
+    end;
+url_host(_Url) ->
+    {error, invalid_base_url}.
+
+scheme(~"https", Host) ->
+    {ok, Host};
+scheme(~"http", Host) ->
+    case loopback(Host) of
+        true -> {ok, Host};
+        false -> {error, invalid_base_url}
+    end;
+scheme(_Scheme, _Host) ->
+    {error, invalid_base_url}.
+
+loopback(~"localhost") ->
+    true;
+loopback(Host) ->
+    case inet:parse_address(binary_to_list(Host)) of
+        {ok, {127, _, _, _}} -> true;
+        {ok, {0, 0, 0, 0, 0, 0, 0, 1}} -> true;
+        _ -> false
+    end.
+
+parsed_host(Url) when is_binary(Url) ->
+    case uri_string:parse(Url) of
+        #{host := Host} -> Host;
+        _ -> undefined
+    end;
+parsed_host(_Url) ->
+    undefined.
 
 %% Each field length-prefixed, so no two different rows share associated data.
 aad(Id, BaseUrl, Format, AuthMode) ->
