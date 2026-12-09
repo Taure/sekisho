@@ -25,7 +25,7 @@ This mirrors the `gakudan_liveboard_sse` pattern (see novaframework/nova#387).
 -export([forward/2, forward/3, register/0, handle_stream/3]).
 %% Pure helpers, exported for unit tests.
 -export([key_from_headers/1, target_url/6, rewrite_body/4, usage/3, stream_usage/2]).
--export([valid_model/1]).
+-export([valid_model/3]).
 -export([upstream_error_body/2, retryable/1]).
 
 -define(TIMEOUT, 120_000).
@@ -80,19 +80,21 @@ check_rate_limit(Lane, Op, Key, Body) ->
             {status, 429, json_headers(), json(#{error => ~"rate limit exceeded"})}
     end.
 
+%% The model is checked against the stored upstream's auth mode before
+%% `resolve/1`, so a refused request never mints a GCP token.
 forward_authorized(Lane, Op, Key, Body) ->
     BodyMap = json:decode(Body),
     Model = maps:get(~"model", BodyMap, undefined),
-    case valid_model(Model) of
+    {ok, #{auth_mode := AuthMode} = Upstream} = sekisho_upstreams:get(maps:get(upstream_id, Key)),
+    Format = atom_to_binary(Lane),
+    case valid_model(Format, AuthMode, Model) of
         true ->
-            forward_model(Lane, Op, Key, BodyMap, Model);
+            forward_model(Format, Op, Key, BodyMap, Model, Upstream);
         false ->
             {status, 400, json_headers(), json(#{error => ~"invalid model"})}
     end.
 
-forward_model(Lane, Op, Key, BodyMap, Model) ->
-    {ok, Upstream} = sekisho_upstreams:get(maps:get(upstream_id, Key)),
-    Format = atom_to_binary(Lane),
+forward_model(Format, Op, Key, BodyMap, Model, Upstream) ->
     case sekisho_upstreams:resolve(Upstream) of
         {ok, #{base_url := BaseUrl, auth_mode := AuthMode, headers := AuthHeaders}} ->
             %% Only chat streams; embeddings have no streaming semantics.
@@ -296,30 +298,21 @@ target_url(~"anthropic", chat, ~"gcp_oauth", Base, Body, Stream) ->
     <<Base/binary, "/publishers/anthropic/models/", Model/binary, Action/binary>>.
 
 -doc """
-Whether a request's `model` is safe to forward: 1 to 128 of `A-Z a-z 0-9 . _ @ -`
-and no `..`. Vertex puts the model in the URL path of a request that carries the
-operator's GCP token, so anything else could steer the path or query on the
-Vertex host.
+Whether a request's `model` is safe to forward to an upstream of this format
+and auth mode. The Vertex lane (`anthropic` with `gcp_oauth`) puts the model in
+the URL path of a request that carries the operator's GCP token, so there it
+must be 1 to 128 of `A-Z a-z 0-9 . _ @ -`: no `/`, `?`, `#`, `%` or `:` that
+could steer the path or query on the Vertex host. Everywhere else the model only
+travels in the JSON body, so it must be 1 to 255 bytes of printable ASCII
+(`0x21` to `0x7E`), which admits `google/gemini-2.0-flash-001` and
+`ft:gpt-4o-mini:org:custom:abc123`.
 """.
--spec valid_model(term()) -> boolean().
-valid_model(Model) when is_binary(Model), byte_size(Model) >= 1, byte_size(Model) =< 128 ->
-    model_chars(Model) andalso binary:match(Model, ~"..") =:= nomatch;
-valid_model(_Model) ->
-    false.
-
-model_chars(<<C, Rest/binary>>) when
-    (C >= $a andalso C =< $z);
-    (C >= $A andalso C =< $Z);
-    (C >= $0 andalso C =< $9);
-    C =:= $.;
-    C =:= $_;
-    C =:= $@;
-    C =:= $-
-->
-    model_chars(Rest);
-model_chars(<<>>) ->
-    true;
-model_chars(_) ->
+-spec valid_model(binary(), binary(), term()) -> boolean().
+valid_model(~"anthropic", ~"gcp_oauth", Model) when is_binary(Model) ->
+    re:run(Model, ~"\\A[A-Za-z0-9._@-]{1,128}\\z", [{capture, none}]) =:= match;
+valid_model(_Format, _AuthMode, Model) when is_binary(Model) ->
+    re:run(Model, ~"\\A[\\x21-\\x7E]{1,255}\\z", [{capture, none}]) =:= match;
+valid_model(_Format, _AuthMode, _Model) ->
     false.
 
 -doc "Rewrite the request body only as the upstream requires.".

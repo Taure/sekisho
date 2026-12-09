@@ -29,7 +29,8 @@
     audit_chain_detects_tamper/1,
     no_body_bytes_reach_ledger_or_audit/1,
     vertex_model_in_path/1,
-    steering_models_refused/1
+    steering_models_refused/1,
+    body_model_names_accepted/1
 ]).
 
 -include_lib("common_test/include/ct.hrl").
@@ -67,7 +68,8 @@ all() ->
         audit_chain_detects_tamper,
         no_body_bytes_reach_ledger_or_audit,
         vertex_model_in_path,
-        steering_models_refused
+        steering_models_refused,
+        body_model_names_accepted
     ].
 
 init_per_suite(Config) ->
@@ -628,7 +630,7 @@ steering_models_refused(Config) ->
     {ok, ApiKeyId} = sekisho_upstreams:create(#{
         name => ~"steer-api-key",
         format => ~"anthropic",
-        base_url => ~"https://127.0.0.1:1",
+        base_url => ?config(stub_base, Config),
         auth_mode => ~"api_key",
         credential => ~"sk-x"
     }),
@@ -641,32 +643,51 @@ steering_models_refused(Config) ->
         }
     end,
     Before = Upstream(),
-    Models = [
+    Steering = [
         ~"claude-x/../../evil",
         ~"claude-x?alt=json",
         ~"claude-x#frag",
-        ~"..",
-        ~"claude..x",
-        ~"",
-        binary:copy(~"m", 129),
-        42
+        ~"claude-x%2F..",
+        ~"claude-x:streamRawPredict"
+    ],
+    Invalid = [~"", ~"claude x", binary:copy(~"m", 256), 42],
+    Refused = {400, #{~"error" => ~"invalid model"}},
+    [
+        ?assertEqual(Refused, decoded(post("/anthropic/v1/messages", Vertex, chat(M))))
+     || M <- Steering ++ Invalid ++ [binary:copy(~"m", 129)]
+    ],
+    %% the api_key lane sends the model in the body, never the URL
+    [
+        ?assertMatch({200, _}, post("/anthropic/v1/messages", ApiKey, chat(M)))
+     || M <- Steering
     ],
     [
-        ?assertEqual(
-            {400, #{~"error" => ~"invalid model"}},
-            decoded(post(Path, Token, #{~"model" => Model, ~"messages" => []}))
-        )
-     || Model <- Models,
-        {Path, Token} <- [
-            {"/anthropic/v1/messages", Vertex},
-            {"/anthropic/v1/messages", ApiKey}
-        ]
+        ?assertEqual(Refused, decoded(post("/anthropic/v1/messages", ApiKey, chat(M))))
+     || M <- Invalid
     ],
-    ?assertEqual(
-        {400, #{~"error" => ~"invalid model"}},
-        decoded(post("/anthropic/v1/messages", ApiKey, #{~"messages" => []}))
-    ),
+    ?assertEqual(Refused, decoded(post("/anthropic/v1/messages", ApiKey, #{~"messages" => []}))),
     ?assertEqual(Before, Upstream()).
+
+body_model_names_accepted(Config) ->
+    {ok, UpId} = sekisho_upstreams:create(#{
+        name => ~"openai-names",
+        format => ~"openai",
+        base_url => ?config(stub_base, Config),
+        auth_mode => ~"api_key",
+        credential => ~"sk-x"
+    }),
+    {ok, #{id := KeyId, token := Token}} = sekisho_keys:issue(~"team-names", UpId, infinity),
+    Models = [
+        ~"google/gemini-2.0-flash-001",
+        ~"ft:gpt-4o-mini-2024-07-18:org:custom:abc123",
+        ~"meta-llama/Llama-3.3-70B-Instruct",
+        ~"llama3:8b"
+    ],
+    [?assertMatch({200, _}, post("/openai/v1/chat/completions", Token, chat(M))) || M <- Models],
+    ?assertEqual(lists:sort(Models), lists:sort([M || #{model := M} <- ledger_rows(KeyId)])).
+
+chat(Model) ->
+    #{~"model" => Model, ~"messages" => [], ~"max_tokens" => 5}.
 
 vertex(Name, Config) ->
     Base = ?config(stub_base, Config),

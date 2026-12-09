@@ -172,27 +172,53 @@ upstream_error_masked_when_enabled_test() ->
 
 %% --- valid_model ---
 
-valid_model_test() ->
+vertex_model_test() ->
     [
-        ?assert(sekisho_gateway:valid_model(M))
-     || M <- [~"claude-sonnet-4-5@20250929", ~"gpt-4.1", ~"text_embed", binary:copy(~"m", 128)]
-    ].
-
-invalid_model_test() ->
+        ?assert(sekisho_gateway:valid_model(~"anthropic", ~"gcp_oauth", M))
+     || M <- [~"claude-sonnet-4-5@20250929", ~"claude-x.1_a", binary:copy(~"m", 128)]
+    ],
     [
-        ?assertNot(sekisho_gateway:valid_model(M))
+        ?assertNot(sekisho_gateway:valid_model(~"anthropic", ~"gcp_oauth", M))
      || M <- [
             ~"a/b",
             ~"a?b",
             ~"a#b",
-            ~"..",
-            ~"a..b",
             ~"a b",
             ~"a%2Fb",
             ~"a:b",
+            ~"a\nb",
             ~"",
             binary:copy(~"m", 129),
             undefined,
+            42
+        ]
+    ].
+
+body_model_test() ->
+    Lanes = [{~"openai", ~"api_key"}, {~"openai", ~"gcp_oauth"}, {~"anthropic", ~"api_key"}],
+    [
+        ?assert(sekisho_gateway:valid_model(F, A, M))
+     || {F, A} <- Lanes,
+        M <- [
+            ~"google/gemini-2.0-flash-001",
+            ~"ft:gpt-4o-mini-2024-07-18:org:custom:abc123",
+            ~"meta-llama/Llama-3.3-70B-Instruct",
+            ~"llama3:8b",
+            binary:copy(~"m", 255)
+        ]
+    ],
+    [
+        ?assertNot(sekisho_gateway:valid_model(F, A, M))
+     || {F, A} <- Lanes,
+        M <- [
+            ~"",
+            ~"a b",
+            ~"a\tb",
+            ~"a\nb",
+            <<"caf", 16#C3, 16#A9>>,
+            <<"a", 127>>,
+            binary:copy(~"m", 256),
+            null,
             42
         ]
     ].
