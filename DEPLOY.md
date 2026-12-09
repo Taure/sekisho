@@ -36,9 +36,11 @@ since Postgres 14), with `hostssl ... scram-sha-256` in `pg_hba.conf`. A server
 that offers MD5, a cleartext password or no TLS is refused. See
 [ADR 0013](docs/adr/0013-db-tls-and-credential-binding.md).
 
-The release refuses to start, before it touches the database, when
-`SEKISHO_DB_CA_FILE` is empty or names a file it cannot read; the log names the
-variable.
+The release refuses to start, before it runs migrations, when
+`SEKISHO_DB_CA_FILE` is empty or does not name a readable, non-empty file; the
+log names the variable. The database pool is started earlier than that check,
+but with TLS on and an unusable CA file it cannot connect, so nothing reaches
+the database before the release stops.
 
 ### Upgrading from a release before credential binding
 
@@ -52,8 +54,10 @@ until the operator rebinds them, on the running node, in three steps.
    bin/sekisho eval 'sekisho_upstreams:rebind_credentials().'
    ```
 
-   It answers `{ok, [#{id, name, base_url, format, auth_mode}]}`. Check every
-   `base_url` against the provider you configured. A row you do not recognise,
+   It answers `{ok, [#{id, name, base_url, host, base_url_ok, format, auth_mode}]}`.
+   `host` is where the credential would be sent, as parsed from `base_url`;
+   check it against the provider you configured. A row with
+   `base_url_ok => false` (not `https`, userinfo, or no host) is always refused. A row you do not recognise,
    or one pointing somewhere unexpected, may have been written by someone with
    database access: delete it and re-create the upstream instead.
 
@@ -64,7 +68,8 @@ until the operator rebinds them, on the running node, in three steps.
    ```
 
    It answers `{ok, #{rebound => [Id], refused => [Id]}}`. A row is refused, and
-   left unbound, if its `base_url` is not the approved one or if the row changed
+   left unbound, if its `base_url` is not the approved one, is not a safe
+   target (see `base_url_ok`), or if the row changed
    since it was read. Run the dry run again to see what is left.
 
 3. Retire. Once the dry run lists nothing, set
@@ -117,6 +122,12 @@ curl -sX POST "$BASE/admin/keys" -H "authorization: Bearer $ADMIN" \
 # Revoke a key (disables it; revoked keys fail verification immediately)
 curl -sX POST "$BASE/admin/keys/<key-id>/revoke" -H "authorization: Bearer $ADMIN"
 ```
+
+A `base_url` must be `https` with a host and no userinfo; plain `http` is
+accepted only to a loopback host (`localhost`, `127.0.0.0/8`, `::1`), for a
+model server on the same machine. Anything else is refused with a 400, so
+`https://api.anthropic.com@evil.example` (whose host is `evil.example`) cannot
+be registered. Any provider host is accepted: there is no allowlist.
 
 Consumers then call `POST /anthropic/v1/messages`, `POST /openai/v1/chat/completions`,
 or `POST /openai/v1/embeddings` with the virtual key as `authorization: Bearer ...`

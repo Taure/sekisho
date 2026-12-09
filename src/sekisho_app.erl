@@ -33,7 +33,7 @@ run_migrations() ->
 
 -doc """
 Refuse to boot with Postgres TLS on and a CA file that is unset, empty or
-unreadable, before anything touches the database.
+unreadable, before migrations run.
 """.
 -spec db_tls(map()) -> ok | {error, {db_ca_file, empty | unreadable}}.
 db_tls(#{ssl := true, ssl_options := Opts}) when is_list(Opts) ->

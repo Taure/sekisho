@@ -100,6 +100,25 @@ The version 0 path (the dry run, `rebind_credentials/1` and the empty
 associated data decrypt) is deleted one release after this one. Rows still
 unbound then must be re-created.
 
+**Upstream target check.** `create/1` and `rebind_credentials/1` refuse a
+`base_url` that is not `https`, carries userinfo or has no host, as parsed by
+`uri_string:parse/1`. Plain `http` is accepted only to a loopback host
+(`localhost`, `127.0.0.0/8`, `::1`), where the key never leaves the machine;
+that covers a local OpenAI-compatible model server and the test stub. The dry
+run shows each row's parsed `host` and whether the check passes, because
+`https://api.anthropic.com@evil.example` reads like the Anthropic API but sends
+the key to `evil.example`. The admin endpoint answers 400 for a refused
+`base_url`.
+
+There is no allowlist of provider hosts. The OpenAI format is the lingua franca
+of self-hosted and third-party model servers (vLLM, Ollama, OpenRouter, Gemini's
+compatibility endpoint), so any fixed list would be wrong for some deployment,
+and a configurable one would be set by the same operator who registers the
+upstreams. The parties an allowlist would stop cannot reach the field anyway:
+a database writer cannot change `base_url` without breaking decryption, and a
+version 0 row needs the operator's approval of the parsed host. Whoever holds
+the admin token can already spend every provider account.
+
 **Admin token comparison.** `sekisho_admin_auth` compares SHA-256 digests of the
 presented and expected token with `crypto:hash_equals/2`. The previous
 byte-by-byte comparison returned early on a length mismatch, which leaked the
