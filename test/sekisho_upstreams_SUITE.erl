@@ -117,7 +117,11 @@ create_refuses_unsafe_url(_Config) ->
             ~"https://",
             ~"https:///v1",
             ~"api.anthropic.com",
-            ~""
+            ~"",
+            ~"https://%65vil.example",
+            ~"https://api.anthropic.com%2Eevil.example/v1",
+            ~"http://127.0.0.1%2Eevil.example",
+            ~"http://[::1]:8000"
         ]
     ].
 
@@ -128,8 +132,7 @@ create_accepts_safe_url(_Config) ->
             ~"HTTPS://api.anthropic.com",
             ~"https://generativelanguage.googleapis.com/v1beta/openai",
             ~"http://127.0.0.1:11434/v1",
-            ~"http://localhost:8000",
-            ~"http://[::1]:8000"
+            ~"http://localhost:8000"
         ]
     ].
 

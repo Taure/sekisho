@@ -124,10 +124,11 @@ curl -sX POST "$BASE/admin/keys/<key-id>/revoke" -H "authorization: Bearer $ADMI
 ```
 
 A `base_url` must be `https` with a host and no userinfo; plain `http` is
-accepted only to a loopback host (`localhost`, `127.0.0.0/8`, `::1`), for a
-model server on the same machine. Anything else is refused with a 400, so
-`https://api.anthropic.com@evil.example` (whose host is `evil.example`) cannot
-be registered. Any provider host is accepted: there is no allowlist.
+accepted only to a loopback host (`localhost`, `127.0.0.0/8`), for a model
+server on the same machine. The host must be plain letters, digits, dots,
+colons and hyphens, with no percent-encoding. Anything else is refused with a
+400, so neither `https://api.anthropic.com@evil.example` (whose host is
+`evil.example`) nor `https://%65vil.example` can be registered. Any provider host is accepted: there is no allowlist.
 
 Consumers then call `POST /anthropic/v1/messages`, `POST /openai/v1/chat/completions`,
 or `POST /openai/v1/embeddings` with the virtual key as `authorization: Bearer ...`

@@ -13,7 +13,8 @@ has rebound it: `rebind_credentials/0` lists them, `rebind_credentials/1`
 rebinds the ones approved. See ADR 0013.
 
 A `base_url` must be `https` with a host and no userinfo; plain `http` is
-accepted only to a loopback host. `create/1` and `rebind_credentials/1` refuse
+accepted only to `localhost` or `127.0.0.0/8`, and the host must be plain
+letters, digits, dots, colons and hyphens (no percent-encoding). `create/1` and `rebind_credentials/1` refuse
 anything else.
 """.
 
@@ -214,12 +215,21 @@ url_host(Url) when is_binary(Url) ->
         #{userinfo := _} ->
             {error, invalid_base_url};
         #{scheme := Scheme, host := Host} when Host =/= <<>> ->
-            scheme(string:lowercase(Scheme), Host);
+            case plain_host(Host) of
+                true -> scheme(string:lowercase(Scheme), Host);
+                false -> {error, invalid_base_url}
+            end;
         _ ->
             {error, invalid_base_url}
     end;
 url_host(_Url) ->
     {error, invalid_base_url}.
+
+%% Letters, digits, dots, colons and hyphens only. `uri_string` keeps a
+%% percent-encoded host as written but httpc connects to it decoded, so
+%% `https://%65vil.example` would be shown as one host and reach another.
+plain_host(Host) ->
+    re:run(Host, ~"\\A[A-Za-z0-9.:-]+\\z", [{capture, none}]) =:= match.
 
 scheme(~"https", Host) ->
     {ok, Host};
@@ -236,7 +246,6 @@ loopback(~"localhost") ->
 loopback(Host) ->
     case inet:parse_address(binary_to_list(Host)) of
         {ok, {127, _, _, _}} -> true;
-        {ok, {0, 0, 0, 0, 0, 0, 0, 1}} -> true;
         _ -> false
     end.
 

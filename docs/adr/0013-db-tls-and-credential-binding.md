@@ -103,8 +103,12 @@ unbound then must be re-created.
 **Upstream target check.** `create/1` and `rebind_credentials/1` refuse a
 `base_url` that is not `https`, carries userinfo or has no host, as parsed by
 `uri_string:parse/1`. Plain `http` is accepted only to a loopback host
-(`localhost`, `127.0.0.0/8`, `::1`), where the key never leaves the machine;
-that covers a local OpenAI-compatible model server and the test stub. The dry
+(`localhost`, `127.0.0.0/8`), where the key never leaves the machine; that
+covers a local OpenAI-compatible model server and the test stub. `::1` is not
+accepted: httpc connects over IPv4 by default and cannot reach it. The host
+must match `\A[A-Za-z0-9.:-]+\z`. `uri_string` keeps a percent-encoded host as
+written, but httpc connects to it decoded, so `https://%65vil.example` would be
+listed as one host and reach `evil.example`. The dry
 run shows each row's parsed `host` and whether the check passes, because
 `https://api.anthropic.com@evil.example` reads like the Anthropic API but sends
 the key to `evil.example`. The admin endpoint answers 400 for a refused
