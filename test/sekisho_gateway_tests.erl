@@ -201,10 +201,36 @@ partial_nothing_seen_estimates_test() ->
     ?assertEqual(iolist_size(json:encode(Body)) div 4, maps:get(input, Usage)),
     ?assertEqual(50, maps:get(output, Usage)).
 
-partial_no_max_tokens_uses_relayed_bytes_test() ->
+partial_no_max_tokens_charges_default_test() ->
     Acc = ~"data: {\"choices\":[{\"delta\":{\"content\":\"hello there\"}}]}\n\n",
     Usage = sekisho_gateway:partial_usage(~"openai", #{~"model" => ~"gemini"}, Acc),
+    ?assertEqual(4096, maps:get(output, Usage)).
+
+partial_no_max_tokens_uses_relayed_bytes_test() ->
+    Acc = binary:copy(~"data: {\"choices\":[{\"delta\":{\"content\":\"hello there\"}}]}\n\n", 1000),
+    Usage = sekisho_gateway:partial_usage(~"openai", #{~"model" => ~"gemini"}, Acc),
     ?assertEqual(byte_size(Acc) div 4, maps:get(output, Usage)).
+
+partial_both_caps_charges_larger_test() ->
+    Body = #{~"max_tokens" => 100, ~"max_completion_tokens" => 300},
+    ?assertEqual(300, maps:get(output, sekisho_gateway:partial_usage(~"openai", Body, <<>>))),
+    ?assertEqual(
+        300,
+        maps:get(
+            output,
+            sekisho_gateway:partial_usage(
+                ~"openai", Body#{~"max_tokens" => 300, ~"max_completion_tokens" => 100}, <<>>
+            )
+        )
+    ).
+
+partial_default_cap_configurable_test() ->
+    application:set_env(sekisho, default_max_output_tokens, 8000),
+    try
+        ?assertEqual(8000, maps:get(output, sekisho_gateway:partial_usage(~"openai", #{}, <<>>)))
+    after
+        application:unset_env(sekisho, default_max_output_tokens)
+    end.
 
 partial_openai_usage_reported_test() ->
     Acc = ~"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":13,\"completion_tokens\":5}}\n\n",

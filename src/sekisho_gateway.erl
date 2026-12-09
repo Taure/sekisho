@@ -4,8 +4,8 @@ The forward path shared by both lanes. Authenticates the virtual key, enforces
 the budget, resolves the upstream, forwards the request (rewriting only what the
 upstream needs), accounts the usage, and returns the provider's response.
 
-Non-streaming requests are forwarded synchronously and returned as a buffered
-body. Streaming requests (`stream: true`) use true SSE passthrough through
+Non-streaming requests are forwarded by a worker the client cannot kill, which
+accounts a 200 before handing the buffered body back. Streaming requests (`stream: true`) use true SSE passthrough through
 `stream/4`, called from `sekisho_stream_handler`, a plain Cowboy handler, so
 Nova never replies after the stream. The stream-vs-error decision is made
 before `stream_reply`, so an upstream that errors still yields a clean status.
@@ -30,6 +30,9 @@ See ADR 0012.
 -define(MAX_BODY, 33_554_432).
 -define(BODY_CHUNK, 1_048_576).
 -define(BODY_PERIOD, 15_000).
+-define(BODY_TIMEOUT, 30_000).
+-define(MAX_HEAP, 16_777_216).
+-define(MAX_OUTPUT, 4096).
 -define(MAX_MODEL, 255).
 -define(STREAMED, sekisho_streamed).
 -define(VERTEX_ANTHROPIC_VERSION, ~"vertex-2023-10-16").
@@ -73,6 +76,7 @@ check_rate_limit(Lane, Op, Key, Req) ->
     end.
 
 with_body(Lane, Op, Key, Req) ->
+    _ = process_flag(max_heap_size, heap_cap()),
     case read_body(Req) of
         {ok, Body} ->
             with_request(Lane, Op, Key, Body);
@@ -88,6 +92,8 @@ with_request(Lane, Op, Key, Body) ->
     case decode(Body) of
         {ok, #{~"model" := Model}} when not is_binary(Model); byte_size(Model) > ?MAX_MODEL ->
             bad_request(~"invalid model");
+        {ok, #{~"stream_options" := Opts}} when not is_map(Opts), Opts =/= null ->
+            bad_request(~"invalid stream_options");
         {ok, BodyMap} ->
             forward_authorized(Lane, Op, Key, BodyMap);
         error ->
@@ -105,10 +111,16 @@ decode(Body) ->
 bad_request(Message) ->
     {status, 400, json_headers(), json(#{error => Message})}.
 
+%% Kills the request process, freeing its heap, before a dense JSON body decodes
+%% into gigabytes of terms. 16 Mi words is 128 MiB on a 64-bit VM.
+heap_cap() ->
+    #{size => ?MAX_HEAP, kill => true, error_logger => false}.
+
 -doc """
 Read the request body in bounded chunks, refusing more than `max_body_bytes`
 (default 32 MiB). A declared `content-length` over the limit is refused before
-any byte is read.
+any byte is read. The whole body must arrive within `body_timeout_ms` (default
+30 s), however slowly it trickles in.
 """.
 -spec read_body(cowboy_req:req()) -> {ok, binary()} | {error, too_large | timeout | bad_body}.
 read_body(Req) ->
@@ -117,8 +129,9 @@ read_body(Req) ->
         Len when is_integer(Len), Len > Max ->
             {error, too_large};
         _ ->
+            Deadline = erlang:monotonic_time(millisecond) + body_timeout(),
             try
-                read_chunks(Req, Max, [])
+                read_chunks(Req, Max, Deadline, [])
             catch
                 exit:timeout -> {error, timeout};
                 exit:{request_error, payload_too_large, _} -> {error, too_large};
@@ -132,17 +145,28 @@ max_body() ->
         _ -> ?MAX_BODY
     end.
 
--spec read_chunks(cowboy_req:req(), non_neg_integer(), [binary()]) ->
-    {ok, binary()} | {error, too_large}.
-read_chunks(Req0, Left, Acc) ->
-    Opts = #{length => min(Left + 1, ?BODY_CHUNK), period => ?BODY_PERIOD},
-    case cowboy_req:read_body(Req0, Opts) of
-        {_, Data, _} when byte_size(Data) > Left ->
-            {error, too_large};
-        {ok, Data, _} ->
-            {ok, iolist_to_binary([lists:reverse(Acc), Data])};
-        {more, Data, Req} ->
-            read_chunks(Req, Left - byte_size(Data), [Data | Acc])
+body_timeout() ->
+    case application:get_env(sekisho, body_timeout_ms) of
+        {ok, Ms} when is_integer(Ms), Ms > 0 -> Ms;
+        _ -> ?BODY_TIMEOUT
+    end.
+
+-spec read_chunks(cowboy_req:req(), non_neg_integer(), integer(), [binary()]) ->
+    {ok, binary()} | {error, too_large | timeout}.
+read_chunks(Req0, Left, Deadline, Acc) ->
+    case Deadline - erlang:monotonic_time(millisecond) of
+        Remaining when Remaining =< 0 ->
+            {error, timeout};
+        Remaining ->
+            Opts = #{length => min(Left + 1, ?BODY_CHUNK), period => min(?BODY_PERIOD, Remaining)},
+            case cowboy_req:read_body(Req0, Opts) of
+                {_, Data, _} when byte_size(Data) > Left ->
+                    {error, too_large};
+                {ok, Data, _} ->
+                    {ok, iolist_to_binary([lists:reverse(Acc), Data])};
+                {more, Data, Req} ->
+                    read_chunks(Req, Left - byte_size(Data), Deadline, [Data | Acc])
+            end
     end.
 
 forward_authorized(Lane, Op, Key, BodyMap) ->
@@ -153,7 +177,7 @@ forward_authorized(Lane, Op, Key, BodyMap) ->
             Model = maps:get(~"model", BodyMap, ~"unknown"),
             %% Only chat streams; embeddings have no streaming semantics.
             Stream = (maps:get(~"stream", BodyMap, false) =:= true) andalso Op =:= chat,
-            Sent = rewrite_body(Format, AuthMode, BodyMap, Stream),
+            Sent = rewrite_body(Format, AuthMode, output_cap(Format, Op, BodyMap), Stream),
             Url = target_url(Format, Op, AuthMode, BaseUrl, Sent, Stream),
             case Stream of
                 true ->
@@ -173,8 +197,32 @@ forward_authorized(Lane, Op, Key, BodyMap) ->
             {status, 502, json_headers(), json(#{error => ~"upstream unavailable"})}
     end.
 
+%% Every chat request reaches the upstream with an output cap, so a stream the
+%% client abandons is always charged at least that cap (see `partial_usage/3`).
+%% Anthropic requires `max_tokens`; the OpenAI format makes it optional.
+output_cap(~"openai", chat, Body) ->
+    case output_caps(Body) of
+        [] -> Body#{~"max_completion_tokens" => default_max_output()};
+        _ -> Body
+    end;
+output_cap(_Format, _Op, Body) ->
+    Body.
+
+output_caps(Body) ->
+    Caps = maps:with([~"max_tokens", ~"max_completion_tokens"], Body),
+    [N || N <- maps:values(Caps), is_integer(N), N > 0].
+
+default_max_output() ->
+    case application:get_env(sekisho, default_max_output_tokens) of
+        {ok, N} when is_integer(N), N > 0 -> N;
+        _ -> ?MAX_OUTPUT
+    end.
+
 %% --- non-streaming forward ---
 
+%% The request and its accounting run in an unlinked worker: a client that
+%% disconnects kills the request process, not the worker, so a completed
+%% upstream call is still charged.
 do_request(Format, Op, Key, Model, Url, AuthHeaders, BodyMap) ->
     ensure_started(),
     Request = {
@@ -183,6 +231,22 @@ do_request(Format, Op, Key, Model, Url, AuthHeaders, BodyMap) ->
         "application/json",
         iolist_to_binary(json:encode(BodyMap))
     },
+    Caller = self(),
+    Tag = make_ref(),
+    {Pid, Mon} = spawn_monitor(fun() ->
+        _ = process_flag(max_heap_size, heap_cap()),
+        Caller ! {Tag, request(Format, Op, Key, Model, Request)}
+    end),
+    receive
+        {Tag, Result} ->
+            demonitor(Mon, [flush]),
+            Result;
+        {'DOWN', Mon, process, Pid, Reason} ->
+            ?LOG_ERROR(#{event => upstream_request_crashed, reason => reason_tag(Reason)}),
+            {status, 502, json_headers(), json(#{error => ~"upstream error"})}
+    end.
+
+request(Format, Op, Key, Model, Request) ->
     HttpOpts = [{timeout, ?TIMEOUT}, {ssl, sekisho_http:ssl_opts()}],
     case request_with_retries(Request, HttpOpts, 1) of
         {ok, {{_, 200, _}, _RespHeaders, RespBody}} ->
@@ -243,18 +307,20 @@ away; the upstream request is cancelled and the partial usage accounted first
 stream(Code, Headers, Spec, Req0) ->
     ensure_started(),
     #{url := Url, auth_headers := AuthHeaders, body := Body} = Spec,
+    Encoded = iolist_to_binary(json:encode(Body)),
     Request = {
         binary_to_list(Url),
         [{"accept", "text/event-stream"} | http_headers(AuthHeaders)],
         "application/json",
-        iolist_to_binary(json:encode(Body))
+        Encoded
     },
     HttpOpts = [{timeout, ?TIMEOUT}, {ssl, sekisho_http:ssl_opts()}],
     AsyncOpts = [{sync, false}, {stream, self}, {body_format, binary}],
     case httpc:request(post, Request, HttpOpts, AsyncOpts) of
         {ok, ReqId} ->
             _ = process_flag(trap_exit, true),
-            await_first(ReqId, Code, Headers, Req0, Spec);
+            Estimate = usage_map(byte_size(Encoded) div 4, max_output(Body, <<>>)),
+            await_first(ReqId, Code, Headers, Req0, Spec#{estimate => Estimate});
         {error, Reason} ->
             ?LOG_ERROR(#{event => upstream_stream_failed, reason => reason_tag(Reason)}),
             error_reply(Req0, 502, ~"upstream error")
@@ -265,7 +331,8 @@ await_first(ReqId, Code, Headers, Req0, Spec) ->
     receive
         {http, {ReqId, stream_start, _Hdrs}} ->
             put(?STREAMED, true),
-            Guard = guard(ReqId, Spec),
+            #{key := Key, model := Model, estimate := Estimate} = Spec,
+            Guard = guard(ReqId, Key, Model, Estimate),
             Req = cowboy_req:stream_reply(Code, Headers, Req0),
             relay(ReqId, Req, Spec#{guard => Guard}, <<>>);
         {http, {ReqId, {{_, UpCode, _}, _Hdrs, UpBody}}} ->
@@ -318,8 +385,10 @@ disconnected(ReqId, Spec, Acc, Why) ->
 
 %% A request process blocked in `cowboy_req:stream_body/3` when its client goes
 %% away never sees the exit signal; Cowboy kills it. The guard charges such a
-%% stream from the request alone, unless the process settled first.
-guard(ReqId, Spec) ->
+%% stream the estimate made before it started (the request body's bytes divided
+%% by four, and the output cap), unless the process settled first. It holds
+%% neither the request body nor the upstream credential.
+guard(ReqId, Key, Model, Estimate) ->
     Owner = self(),
     spawn(fun() ->
         Ref = monitor(process, Owner),
@@ -328,11 +397,14 @@ guard(ReqId, Spec) ->
                 ok;
             {'DOWN', Ref, process, Owner, _} ->
                 _ = httpc:cancel_request(ReqId),
-                settle(Spec, partial, <<>>)
+                account(Key, Model, Estimate)
         end
     end).
 
+%% Release the guard before writing, so a process killed mid-write is never
+%% charged a second time by its guard.
 settle(#{format := Format, key := Key, model := Model, body := Body} = Spec, Kind, Acc) ->
+    release(Spec),
     try charged(Kind, Format, Body, Acc) of
         Usage -> account(Key, Model, Usage)
     catch
@@ -343,8 +415,7 @@ settle(#{format := Format, key := Key, model := Model, body := Body} = Spec, Kin
                 class => Class,
                 reason => reason_tag(Reason)
             })
-    end,
-    release(Spec).
+    end.
 
 charged(full, Format, _Body, Acc) -> stream_usage(Format, Acc);
 charged(partial, Format, Body, Acc) -> partial_usage(Format, Body, Acc).
@@ -472,7 +543,11 @@ rewrite_body(~"anthropic", ~"gcp_oauth", Body, _Stream) ->
     (maps:remove(~"model", Body))#{~"anthropic_version" => ?VERTEX_ANTHROPIC_VERSION};
 rewrite_body(~"openai", _AuthMode, Body, true) ->
     %% Without this, Gemini's OpenAI-compat stream omits the final usage chunk.
-    Opts = maps:get(~"stream_options", Body, #{}),
+    Opts =
+        case maps:get(~"stream_options", Body, #{}) of
+            #{} = Map -> Map;
+            null -> #{}
+        end,
     Body#{~"stream_options" => Opts#{~"include_usage" => true}};
 rewrite_body(_Format, _AuthMode, Body, _Stream) ->
     Body.
@@ -527,8 +602,9 @@ stream_usage(_Format, _Body) ->
 -doc """
 Usage to charge for a stream cut short by the client. Counters the stream has
 already reported are used as-is. An unreported output count is charged as the
-request's `max_tokens` (or `max_completion_tokens`), else as the relayed bytes
-divided by four; an unreported input count as the request body's bytes divided
+request's `max_tokens` or `max_completion_tokens` (the larger when both are
+set), else as the relayed bytes divided by four or `default_max_output_tokens`,
+whichever is larger; an unreported input count as the request body's bytes divided
 by four. Both fallbacks overestimate on purpose: disconnecting must never be
 cheaper than finishing.
 """.
@@ -562,9 +638,11 @@ pick(false, _Seen, Fallback) -> Fallback.
 body_estimate(Body) ->
     iolist_size(json:encode(Body)) div 4.
 
-max_output(#{~"max_tokens" := N}, _Acc) when is_integer(N), N >= 0 -> N;
-max_output(#{~"max_completion_tokens" := N}, _Acc) when is_integer(N), N >= 0 -> N;
-max_output(_Body, Acc) -> byte_size(Acc) div 4.
+max_output(Body, Acc) ->
+    case output_caps(Body) of
+        [] -> max(byte_size(Acc) div 4, default_max_output());
+        Caps -> lists:max(Caps)
+    end.
 
 sse_objects(Body) ->
     [decode_data(L) || L <- binary:split(Body, ~"\n", [global]), is_data_line(L)].

@@ -35,7 +35,15 @@
     killed_stream_still_accounted/1,
     accounting_failure_still_limits/1,
     long_model_rejected/1,
-    lane_get_not_allowed/1
+    lane_get_not_allowed/1,
+    abandoned_stream_charged_cap/1,
+    openai_output_capped/1,
+    non_streamed_disconnect_accounted/1,
+    dense_body_killed/1,
+    large_image_body_accepted/1,
+    body_stall_times_out/1,
+    body_trickle_times_out/1,
+    stream_options_not_map_rejected/1
 ]).
 -export([log/2]).
 
@@ -80,7 +88,15 @@ all() ->
         killed_stream_still_accounted,
         accounting_failure_still_limits,
         long_model_rejected,
-        lane_get_not_allowed
+        lane_get_not_allowed,
+        abandoned_stream_charged_cap,
+        openai_output_capped,
+        non_streamed_disconnect_accounted,
+        dense_body_killed,
+        large_image_body_accepted,
+        body_stall_times_out,
+        body_trickle_times_out,
+        stream_options_not_map_rejected
     ].
 
 init_per_suite(Config) ->
@@ -844,6 +860,161 @@ lane_get_not_allowed(_Config) ->
         end
      || Path <- [~"/anthropic/v1/messages", ~"/openai/v1/chat/completions"]
     ].
+
+abandoned_stream_charged_cap(Config) ->
+    {KeyId, Token} = stub_key(Config, ~"openai", ~"team-abandon"),
+    Body = iolist_to_binary(
+        json:encode(#{
+            ~"model" => ~"gpt",
+            ~"messages" => [],
+            ~"stream" => true,
+            ~"sekisho_test_flood" => true
+        })
+    ),
+    {ok, Sock} = gen_tcp:connect("127.0.0.1", 8080, [binary, {active, false}, {recbuf, 1024}]),
+    ok = gen_tcp:send(Sock, request(~"/openai/v1/chat/completions", Token, Body)),
+    timer:sleep(1500),
+    ok = gen_tcp:close(Sock),
+    [Row] = wait_for(fun() -> ledger_rows(KeyId) end, 150),
+    ?assert(maps:get(output_tokens, Row) >= 4096).
+
+openai_output_capped(Config) ->
+    {_KeyId, Token} = stub_key(Config, ~"openai", ~"team-cap"),
+    Chat = #{~"model" => ~"gpt", ~"messages" => []},
+    {200, _} = post("/openai/v1/chat/completions", Token, Chat#{
+        ~"sekisho_test_record_key" => ~"cap-default"
+    }),
+    {200, _} = post("/openai/v1/chat/completions", Token, Chat#{
+        ~"max_tokens" => 50, ~"sekisho_test_record_key" => ~"cap-client"
+    }),
+    ?assertMatch(
+        [{_, #{~"max_completion_tokens" := 4096}}],
+        ets:lookup(sekisho_stub_state, {sent, ~"cap-default"})
+    ),
+    [{_, Client}] = ets:lookup(sekisho_stub_state, {sent, ~"cap-client"}),
+    ?assertMatch(#{~"max_tokens" := 50}, Client),
+    ?assertNotMatch(#{~"max_completion_tokens" := _}, Client).
+
+non_streamed_disconnect_accounted(Config) ->
+    {KeyId, Token} = stub_key(Config, ~"anthropic", ~"team-ns-dc"),
+    Body = iolist_to_binary(
+        json:encode(#{
+            ~"model" => ~"claude",
+            ~"messages" => [],
+            ~"max_tokens" => 10,
+            ~"sekisho_test_delay_ms" => 1000
+        })
+    ),
+    {ok, Sock} = gen_tcp:connect("127.0.0.1", 8080, [binary, {active, false}]),
+    ok = gen_tcp:send(Sock, request(~"/anthropic/v1/messages", Token, Body)),
+    timer:sleep(300),
+    ok = gen_tcp:close(Sock),
+    [Row] = wait_for(fun() -> ledger_rows(KeyId) end),
+    ?assertMatch(#{input_tokens := 11, output_tokens := 7}, Row).
+
+dense_body_killed(Config) ->
+    {KeyId, Token} = stub_key(Config, ~"anthropic", ~"team-dense"),
+    Body = iolist_to_binary([
+        ~"{\"model\":\"claude\",\"max_tokens\":10,\"messages\":[",
+        binary:copy(~"0,", 15_000_000),
+        ~"0]}"
+    ]),
+    erlang:garbage_collect(),
+    Before = erlang:memory(processes),
+    Resp = raw_post(~"/anthropic/v1/messages", Token, Body),
+    ?assertMatch(<<"HTTP/1.1 500", _/binary>>, Resp),
+    ?assert(erlang:memory(processes) - Before < 100_000_000),
+    ?assertEqual([], ledger_rows(KeyId)).
+
+large_image_body_accepted(Config) ->
+    {KeyId, Token} = stub_key(Config, ~"anthropic", ~"team-image"),
+    Image = #{
+        ~"type" => ~"image",
+        ~"source" => #{
+            ~"type" => ~"base64",
+            ~"media_type" => ~"image/png",
+            ~"data" => binary:copy(~"QUFB", 7_250_000)
+        }
+    },
+    {Code, _} = post("/anthropic/v1/messages", Token, #{
+        ~"model" => ~"claude",
+        ~"max_tokens" => 10,
+        ~"messages" => [#{~"role" => ~"user", ~"content" => [Image]}]
+    }),
+    ?assertEqual(200, Code),
+    ?assertMatch([_], ledger_rows(KeyId)).
+
+body_stall_times_out(Config) ->
+    {_KeyId, Token} = stub_key(Config, ~"anthropic", ~"team-stall"),
+    with_body_timeout(fun() ->
+        {ok, Sock} = gen_tcp:connect("127.0.0.1", 8080, [binary, {active, false}]),
+        ok = gen_tcp:send(Sock, headers(~"/anthropic/v1/messages", Token, 100)),
+        Resp = recv_until(Sock, ~"\r\n\r\n", <<>>),
+        ok = gen_tcp:close(Sock),
+        ?assertMatch(<<"HTTP/1.1 408", _/binary>>, Resp)
+    end).
+
+body_trickle_times_out(Config) ->
+    {_KeyId, Token} = stub_key(Config, ~"anthropic", ~"team-trickle"),
+    with_body_timeout(fun() ->
+        {ok, Sock} = gen_tcp:connect("127.0.0.1", 8080, [binary, {active, false}]),
+        ok = gen_tcp:send(Sock, headers(~"/anthropic/v1/messages", Token, 100)),
+        Trickle = spawn(fun() -> trickle(Sock, 100) end),
+        try
+            Resp = recv_until(Sock, ~"\r\n\r\n", <<>>),
+            ?assertMatch(<<"HTTP/1.1 408", _/binary>>, Resp)
+        after
+            exit(Trickle, kill),
+            gen_tcp:close(Sock)
+        end
+    end).
+
+stream_options_not_map_rejected(Config) ->
+    {KeyId, Token} = stub_key(Config, ~"openai", ~"team-so"),
+    {Code, Resp} = post("/openai/v1/chat/completions", Token, #{
+        ~"model" => ~"gpt", ~"messages" => [], ~"stream" => true, ~"stream_options" => ~"x"
+    }),
+    ?assertEqual(400, Code),
+    ?assertEqual(#{~"error" => ~"invalid stream_options"}, json:decode(Resp)),
+    ?assertEqual([], ledger_rows(KeyId)).
+
+trickle(_Sock, 0) ->
+    ok;
+trickle(Sock, N) ->
+    _ = gen_tcp:send(Sock, ~" "),
+    timer:sleep(200),
+    trickle(Sock, N - 1).
+
+with_body_timeout(Fun) ->
+    Prev = application:get_env(sekisho, body_timeout_ms),
+    application:set_env(sekisho, body_timeout_ms, 1000),
+    try
+        Fun()
+    after
+        restore_env(body_timeout_ms, Prev)
+    end.
+
+headers(Path, Token, Length) ->
+    [
+        ~"POST ",
+        Path,
+        ~" HTTP/1.1\r\nhost: localhost\r\nauthorization: Bearer ",
+        Token,
+        ~"\r\ncontent-type: application/json\r\ncontent-length: ",
+        integer_to_binary(Length),
+        ~"\r\n\r\n"
+    ].
+
+stub_key(Config, Format, Team) ->
+    {ok, UpId} = sekisho_upstreams:create(#{
+        name => Team,
+        format => Format,
+        base_url => ?config(stub_base, Config),
+        auth_mode => ~"api_key",
+        credential => ~"sk-stub"
+    }),
+    {ok, #{id := KeyId, token := Token}} = sekisho_keys:issue(Team, UpId, infinity),
+    {KeyId, Token}.
 
 raw_post(Path, Token, Body) ->
     {ok, Sock} = gen_tcp:connect("127.0.0.1", 8080, [binary, {active, false}]),
