@@ -75,6 +75,17 @@ Consumers then call `POST /anthropic/v1/messages`, `POST /openai/v1/chat/complet
 or `POST /openai/v1/embeddings` with the virtual key as `authorization: Bearer ...`
 or `x-api-key: ...`.
 
+Every request needs a `model` string, or it gets `400 {"error":"invalid model"}`
+before anything is sent upstream:
+
+- Claude on Vertex (`format` `anthropic`, `auth_mode` `gcp_oauth`) puts the model
+  in the URL, so it must be 1 to 128 characters from `A-Z a-z 0-9 . _ @ -`, such
+  as `claude-sonnet-4-5@20250929`. A `/`, `?`, `#`, `%`, `:` or space is refused,
+  and no GCP token is minted for the request.
+- Every other upstream sends the model in the JSON body only, so it may be 1 to
+  255 bytes of printable ASCII (`0x21` to `0x7E`, no spaces), such as
+  `google/gemini-2.0-flash-001` or `ft:gpt-4o-mini-2024-07-18:org:custom:abc123`.
+
 ## Reporting (compliance evidence)
 
 The read endpoints expose keys, usage, and audit over the same admin token. They
