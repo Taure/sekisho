@@ -8,10 +8,11 @@ init(Req0, State) ->
     Path = cowboy_req:path(Req1),
     record(Body),
     Req =
-        case {is_stream(Body), flood(Body)} of
-            {true, true} -> stream_flood(Req1);
-            {true, false} -> stream_sse(Path, slow_key(Body), Req1);
-            {false, _} -> json_reply(Path, Body, Req1)
+        case {is_stream(Body), flood(Body), field(~"sekisho_test_logprobs", Body)} of
+            {true, true, _} -> stream_flood(Req1);
+            {true, false, N} when is_integer(N) -> stream_logprobs(N, Req1);
+            {true, false, _} -> stream_sse(Path, slow_key(Body), Req1);
+            {false, _, _} -> json_reply(Path, Body, Req1)
         end,
     {ok, Req, State}.
 
@@ -51,6 +52,35 @@ stream_flood(Req0) ->
     ok = cowboy_req:stream_body(~"data: [DONE]\n\n", fin, Req),
     Req.
 
+field(Name, Body) ->
+    try json:decode(Body) of
+        #{Name := Value} -> Value;
+        _ -> undefined
+    catch
+        _:_ -> undefined
+    end.
+
+%% An OpenAI stream with `logprobs` and `top_logprobs: 20`: every chunk carries
+%% twenty alternatives and `"usage":null`, then one usage chunk.
+stream_logprobs(N, Req0) ->
+    Req = cowboy_req:stream_reply(200, #{~"content-type" => ~"text/event-stream"}, Req0),
+    Alt = ~"{\"token\":\"tok\",\"logprob\":-1.2345678,\"bytes\":[116,111,107]}",
+    Top = <<(binary:copy(<<Alt/binary, ",">>, 19))/binary, Alt/binary>>,
+    Chunk = <<
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"tok\"},\"logprobs\":{\"content\":[",
+        "{\"token\":\"tok\",\"logprob\":-0.5,\"bytes\":[116,111,107],\"top_logprobs\":[",
+        Top/binary,
+        "]}]}}],\"usage\":null}\n\n"
+    >>,
+    _ = [ok = cowboy_req:stream_body(Chunk, nofin, Req) || _ <- lists:seq(1, N)],
+    Usage = iolist_to_binary([
+        ~"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":13,\"completion_tokens\":",
+        integer_to_binary(N),
+        ~"}}\n\ndata: [DONE]\n\n"
+    ]),
+    ok = cowboy_req:stream_body(Usage, fin, Req),
+    Req.
+
 is_stream(Body) ->
     try json:decode(Body) of
         #{~"stream" := true} -> true;
@@ -61,7 +91,18 @@ is_stream(Body) ->
 
 json_reply(Path, Body, Req) ->
     timer:sleep(delay(Body)),
-    reply(Path, Body, Req).
+    case {field(~"sekisho_test_garbage", Body), field(~"sekisho_test_embeddings", Body)} of
+        {true, _} -> cowboy_req:reply(200, json_ct(), ~"<html>not json</html>", Req);
+        {_, [Rows, Dims]} -> cowboy_req:reply(200, json_ct(), embeddings(Rows, Dims), Req);
+        _ -> reply(Path, Body, Req)
+    end.
+
+embeddings(Rows, Dims) ->
+    Row = <<"[", (binary:copy(~"0.0123456789,", Dims - 1))/binary, "0.0123456789]">>,
+    Item = <<"{\"object\":\"embedding\",\"index\":0,\"embedding\":", Row/binary, "}">>,
+    Data = <<(binary:copy(<<Item/binary, ",">>, Rows - 1))/binary, Item/binary>>,
+    <<"{\"object\":\"list\",\"data\":[", Data/binary,
+        "],\"usage\":{\"prompt_tokens\":9,\"total_tokens\":9}}">>.
 
 delay(Body) ->
     try json:decode(Body) of

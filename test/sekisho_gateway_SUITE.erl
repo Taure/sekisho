@@ -43,7 +43,12 @@
     large_image_body_accepted/1,
     body_stall_times_out/1,
     body_trickle_times_out/1,
-    stream_options_not_map_rejected/1
+    stream_options_not_map_rejected/1,
+    logprobs_flood_charged/1,
+    large_embeddings_charged/1,
+    undecodable_response_estimated/1,
+    invalid_n_rejected/1,
+    stream_not_boolean_rejected/1
 ]).
 -export([log/2]).
 
@@ -96,7 +101,12 @@ all() ->
         large_image_body_accepted,
         body_stall_times_out,
         body_trickle_times_out,
-        stream_options_not_map_rejected
+        stream_options_not_map_rejected,
+        logprobs_flood_charged,
+        large_embeddings_charged,
+        undecodable_response_estimated,
+        invalid_n_rejected,
+        stream_not_boolean_rejected
     ].
 
 init_per_suite(Config) ->
@@ -976,6 +986,102 @@ stream_options_not_map_rejected(Config) ->
     }),
     ?assertEqual(400, Code),
     ?assertEqual(#{~"error" => ~"invalid stream_options"}, json:decode(Resp)),
+    ?assertEqual([], ledger_rows(KeyId)).
+
+logprobs_flood_charged(Config) ->
+    {KeyId, Token} = stub_key(Config, ~"openai", ~"team-logprobs"),
+    Sampler = spawn_link(fun() -> sample(0) end),
+    {Code, _CT, Resp} = post_stream("/openai/v1/chat/completions", Token, #{
+        ~"model" => ~"gpt",
+        ~"messages" => [],
+        ~"stream" => true,
+        ~"logprobs" => true,
+        ~"top_logprobs" => 20,
+        ~"sekisho_test_logprobs" => 20_000
+    }),
+    Sampler ! {stop, self()},
+    MaxHeap =
+        receive
+            {heap, Words} -> Words
+        end,
+    ?assertEqual(200, Code),
+    ?assert(byte_size(Resp) > 20_000_000),
+    ?assertMatch([#{input_tokens := 13, output_tokens := 20_000}], ledger_rows(KeyId)),
+    ct:pal("stream process peak heap: ~p words", [MaxHeap]),
+    ?assert(MaxHeap > 0),
+    ?assert(MaxHeap < 2_097_152).
+
+sample(Max) ->
+    Heaps = [W || P <- streaming(), {total_heap_size, W} <- [process_info(P, total_heap_size)]],
+    receive
+        {stop, From} -> From ! {heap, lists:max([Max | Heaps])}
+    after 5 ->
+        sample(lists:max([Max | Heaps]))
+    end.
+
+large_embeddings_charged(Config) ->
+    {KeyId, Token} = stub_key(Config, ~"openai", ~"team-big-emb"),
+    {Code, Resp} = post("/openai/v1/embeddings", Token, #{
+        ~"model" => ~"emb", ~"input" => [~"a"], ~"sekisho_test_embeddings" => [2048, 1536]
+    }),
+    ?assertEqual(200, Code),
+    ?assert(byte_size(Resp) > 2048 * 1536 * 12),
+    ?assertMatch(<<"{\"object\":\"list\",\"data\":[", _/binary>>, Resp),
+    ?assertMatch([#{input_tokens := 9, output_tokens := 0}], ledger_rows(KeyId)).
+
+undecodable_response_estimated(Config) ->
+    {KeyId, Token} = stub_key(Config, ~"openai", ~"team-garbage"),
+    BodyMap = #{
+        ~"model" => ~"gpt",
+        ~"messages" => [],
+        ~"n" => 3,
+        ~"max_completion_tokens" => 10,
+        ~"sekisho_test_garbage" => true
+    },
+    ok = logger:add_handler(key_capture, ?MODULE, #{config => #{pid => self()}}),
+    try
+        {Code, Resp} = post("/openai/v1/chat/completions", Token, BodyMap),
+        ?assertEqual(200, Code),
+        ?assertEqual(~"<html>not json</html>", Resp),
+        ?assertEqual([], [E || E <- logged(), contains_marker(E, ~"not json")])
+    after
+        logger:remove_handler(key_capture)
+    end,
+    [Row] = ledger_rows(KeyId),
+    ?assertEqual(iolist_size(json:encode(BodyMap)) div 4, maps:get(input_tokens, Row)),
+    ?assertEqual(30, maps:get(output_tokens, Row)),
+    {ok, AuditRows} = sekisho_repo:all(kura_query:from(sekisho_audit_schema)),
+    ?assertMatch(
+        [_],
+        [R || #{event := ~"usage_estimated", virtual_key_id := Id} = R <- AuditRows, Id =:= KeyId]
+    ).
+
+invalid_n_rejected(Config) ->
+    {KeyId, Token} = stub_key(Config, ~"openai", ~"team-n"),
+    Chat = #{~"model" => ~"gpt", ~"messages" => []},
+    [
+        begin
+            {Code, Resp} = post("/openai/v1/chat/completions", Token, Chat#{~"n" => N}),
+            ?assertEqual(400, Code),
+            ?assertEqual(#{~"error" => ~"invalid n"}, json:decode(Resp))
+        end
+     || N <- [0, 129, -1, ~"2", 1.5, null]
+    ],
+    ?assertEqual([], ledger_rows(KeyId)),
+    ?assertMatch({200, _}, post("/openai/v1/chat/completions", Token, Chat#{~"n" => 128})).
+
+stream_not_boolean_rejected(Config) ->
+    {KeyId, Token} = stub_key(Config, ~"openai", ~"team-stream-type"),
+    [
+        begin
+            {Code, Resp} = post("/openai/v1/chat/completions", Token, #{
+                ~"model" => ~"gpt", ~"messages" => [], ~"stream" => S
+            }),
+            ?assertEqual(400, Code),
+            ?assertEqual(#{~"error" => ~"invalid stream"}, json:decode(Resp))
+        end
+     || S <- [~"true", 1, null]
+    ],
     ?assertEqual([], ledger_rows(KeyId)).
 
 trickle(_Sock, 0) ->
