@@ -36,19 +36,41 @@ since Postgres 14), with `hostssl ... scram-sha-256` in `pg_hba.conf`. A server
 that offers MD5, a cleartext password or no TLS is refused. See
 [ADR 0013](docs/adr/0013-db-tls-and-credential-binding.md).
 
+The release refuses to start, before it touches the database, when
+`SEKISHO_DB_CA_FILE` is empty or names a file it cannot read; the log names the
+variable.
+
 ### Upgrading from a release before credential binding
 
 Provider credentials are now encrypted bound to their upstream row. Rows written
 by an older release stay unusable (`credential_unbound`, logged per request)
-until they are rebound once, on the running node:
+until the operator rebinds them, on the running node, in three steps.
 
-```bash
-bin/sekisho eval 'sekisho_upstreams:rebind_credentials().'
-```
+1. Dry run. It lists every unbound row and changes nothing:
 
-It answers `{ok, #{rebound => N, failed => [Id]}}` and is safe to run again.
-Run it straight after the upgrade, while the upstream rows are known to be
-untouched: it binds each credential to the target its row holds at that moment.
+   ```bash
+   bin/sekisho eval 'sekisho_upstreams:rebind_credentials().'
+   ```
+
+   It answers `{ok, [#{id, name, base_url, format, auth_mode}]}`. Check every
+   `base_url` against the provider you configured. A row you do not recognise,
+   or one pointing somewhere unexpected, may have been written by someone with
+   database access: delete it and re-create the upstream instead.
+
+2. Approve. Pass each id you checked with the `base_url` you checked:
+
+   ```bash
+   bin/sekisho eval 'sekisho_upstreams:rebind_credentials(#{<<"ID">> => <<"https://api.anthropic.com">>}).'
+   ```
+
+   It answers `{ok, #{rebound => [Id], refused => [Id]}}`. A row is refused, and
+   left unbound, if its `base_url` is not the approved one or if the row changed
+   since it was read. Run the dry run again to see what is left.
+
+3. Retire. Once the dry run lists nothing, set
+   `{sekisho, [{legacy_credentials, retired}]}` in the release config and
+   restart. From then on a credential encrypted the old way never decrypts, so
+   a legacy ciphertext written back into the database cannot be rebound.
 
 Non-2xx upstream bodies pass through to the client by default. To mask them with
 a generic body (status preserved), set `{sekisho, [{mask_upstream_errors, true}]}`

@@ -37,6 +37,10 @@ crosses the wire, and a man in the middle holding a certificate the client
 accepts still cannot relay the exchange. There is no fallback to plaintext. The
 dev config stays plaintext against the local Docker Postgres.
 
+`sekisho_app:start/2` refuses to boot, before migrations, when TLS is on and
+`SEKISHO_DB_CA_FILE` is empty or not a readable, non-empty file. It logs the
+variable's name only.
+
 **Credential binding.** The credential is encrypted with associated data built
 from the row: a domain tag, `id`, `base_url`, `format` and `auth_mode`, each
 length-prefixed so that two different rows can never produce the same bytes.
@@ -51,7 +55,8 @@ length-prefixed so that two different rows can never produce the same bytes.
   is not needed to steal the key once `base_url` is bound, but they are part of
   "where and how the secret goes", so they are bound too. Binding costs nothing.
 - `name`, `enabled` and timestamps are left out. They do not change where the
-  secret goes, and they can be edited legitimately without re-encrypting.
+  secret goes, and they can be edited legitimately without re-encrypting. A
+  database writer can therefore rename an upstream or re-enable a disabled one.
 
 A new column `credential_version` marks the format: 0 for no associated data,
 1 for bound. `create/1` writes version 1. `resolve/1` refuses a version 0 row
@@ -59,18 +64,41 @@ A new column `credential_version` marks the format: 0 for no associated data,
 (`decrypt_failed`). Both fail closed: the request gets a 502 and the credential
 is never decrypted under the wrong target.
 
-Existing rows are migrated by `sekisho_upstreams:rebind_credentials/0`, run once
-by the operator after the upgrade (`bin/sekisho eval`). It decrypts each version
-0 row with empty associated data, re-encrypts it under the row's data and sets
-version 1. Each update is conditional on the row still being version 0 with the
-ciphertext that was read, so the function is idempotent and safe under
-concurrent runs.
+Existing rows are rebound by the operator, never automatically, in three
+steps (`bin/sekisho eval`):
 
-It is deliberately not run at boot. A version 0 ciphertext from an old backup,
-written back into a row whose `base_url` an attacker has changed and with the
-version reset to 0, would be rebound to the attacker's target by the next boot.
-A one-off command run at upgrade time narrows that window to the moment the
-operator chooses.
+- `sekisho_upstreams:rebind_credentials/0` is a dry run. It lists every version
+  0 row with its id, name, `base_url`, `format` and `auth_mode`, and changes
+  nothing.
+- `sekisho_upstreams:rebind_credentials/1` takes a map from row id to the
+  `base_url` the operator checked. It decrypts each approved row with empty
+  associated data, re-encrypts it under the row's data and sets version 1, with
+  one `UPDATE ... WHERE id AND credential_version = 0 AND credential_enc AND
+  base_url AND format AND auth_mode` matching exactly what was read and
+  approved. A row whose `base_url` is not the approved one, or that changed
+  between the read and the update (a concurrent writer), is refused and left
+  unbound. It returns the ids rebound and refused.
+- Once no version 0 row is left, the operator sets
+  `{sekisho, [{legacy_credentials, retired}]}`. From then on
+  `sekisho_crypto:decrypt/2` refuses every decrypt with empty associated data,
+  and `rebind_credentials/1` returns `{error, legacy_retired}`.
+
+The threat is a database writer. A version 0 ciphertext from an old backup can
+be written back into a row whose `base_url` they changed, with the version reset
+to 0. A rebind that binds whatever the row holds would bind the real provider
+key to their host, and a rebind that can be re-run reopens that door every time
+it runs. Hence no rebind at boot, a dry run the operator reads, approval per
+row and per `base_url`, and an end to legacy decryption.
+
+The retirement marker is a release-config flag rather than a database row. A
+row would be writable by exactly the attacker it guards against: they could
+clear it and reopen legacy decryption. The config is outside their reach and needs
+no schema. The cost is that the
+operator must remember to set it; DEPLOY.md makes it the last upgrade step.
+
+The version 0 path (the dry run, `rebind_credentials/1` and the empty
+associated data decrypt) is deleted one release after this one. Rows still
+unbound then must be re-created.
 
 **Admin token comparison.** `sekisho_admin_auth` compares SHA-256 digests of the
 presented and expected token with `crypto:hash_equals/2`. The previous
@@ -81,8 +109,12 @@ token's length.
 
 **Positive.**
 
-- A database-write attacker without the master key can no longer redirect or
-  reuse a provider credential. A changed row fails closed.
+- A database writer without the master key can no longer extract a provider
+  key: changing where a credential is sent, or moving it to another row, makes
+  it fail to decrypt. They can still spend any provider account: repoint a
+  virtual key's `upstream_id` at another upstream, or insert a virtual key whose
+  token they know. Usage stays visible in the ledger and audit log, but the
+  binding does not prevent it.
 - Network observers see neither data nor a reusable authentication exchange.
 
 **Negative.**
@@ -90,10 +122,11 @@ token's length.
 - Deployments must provide a CA file and a Postgres with TLS and SCRAM; a
   server still on MD5 or without TLS will not accept connections.
 - After the upgrade, upstreams written by an older release are unusable until
-  `rebind_credentials/0` has run. Requests against them return 502 and log
-  `credential_unbound`.
+  the operator has approved them with `rebind_credentials/1`. Requests against
+  them return 502 and log `credential_unbound`.
 - Legitimately changing an upstream's `base_url`, `format` or `auth_mode` now
   means re-creating the upstream (or re-encrypting the credential); there is no
   admin edit path today, so nothing breaks.
-- The SCRAM and channel-binding settings take effect on the minato-based
-  kura_postgres. The pgo-based driver ignores `channel_binding` and `auth`.
+- The TLS, SCRAM and channel-binding settings are handed to minato through
+  `kura_backend_postgres`; a test checks that <code>kura_pool_minato:connection/1</code>
+  keeps all three from the prod config.
