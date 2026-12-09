@@ -1,14 +1,10 @@
 -module(sekisho_openai_controller).
 -moduledoc """
-OpenAI-format lanes:
-- `POST /openai/v1/chat/completions`
-- `POST /openai/v1/embeddings`
+OpenAI-format embeddings lane: `POST /openai/v1/embeddings`. Chat completions
+are served by `sekisho_stream_handler`.
 """.
 
--export([chat/1, embeddings/1]).
-
-chat(Req) ->
-    sekisho_gateway:forward(openai, chat, Req).
+-export([embeddings/1]).
 
 embeddings(Req) ->
     sekisho_gateway:forward(openai, embeddings, Req).

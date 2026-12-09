@@ -4,47 +4,47 @@ The forward path shared by both lanes. Authenticates the virtual key, enforces
 the budget, resolves the upstream, forwards the request (rewriting only what the
 upstream needs), accounts the usage, and returns the provider's response.
 
-Non-streaming requests are forwarded synchronously and returned as a buffered
-body. Streaming requests (`stream: true`) use true SSE passthrough: the
-controller returns `{stream, ...}`, picked up by a Nova return-handler
-(`handle_stream/3`, registered via `register/0`). That handler forwards to the
-upstream with `httpc` async streaming, relays each chunk to the client with
-`cowboy_req:stream_body/3`, accounts usage at `stream_end`, and then exits -
-never returning, so Nova's post-handler `cowboy_req:reply` (which would crash
-with `{response_already_sent}`) never runs. The stream-vs-error decision is made
+Non-streaming requests are forwarded by a worker the client cannot kill, which
+accounts a 200 before handing the buffered body back. Streaming requests (`stream: true`) use true SSE passthrough through
+`stream/4`, called from `sekisho_stream_handler`, a plain Cowboy handler, so
+Nova never replies after the stream. The stream-vs-error decision is made
 before `stream_reply`, so an upstream that errors still yields a clean status.
-This mirrors the `gakudan_liveboard_sse` pattern (see novaframework/nova#387).
+See ADR 0012.
 """.
 
 -include_lib("kernel/include/logger.hrl").
 
-%% handle_stream/3's 2nd arg is Nova's controller callback - part of the
-%% return-handler contract, unused here.
--hank([{unnecessary_function_arguments, [{handle_stream, 3, 2}]}]).
-
--export([forward/2, forward/3, register/0, handle_stream/3]).
+-export([forward/3, stream/4]).
 %% Pure helpers, exported for unit tests.
--export([key_from_headers/1, target_url/6, rewrite_body/4, usage/3, stream_usage/2]).
+-export([key_from_headers/1, target_url/6, rewrite_body/4, usage/3, usage_only/1]).
+-export([sse_new/0, sse_scan/3, sse_usage/4, reason_tag/1, streamed/0]).
 -export([upstream_error_body/2, retryable/1]).
 
+-export_type([result/0]).
+
+-type result() ::
+    {status, cowboy:http_status(), cowboy:http_headers(), binary()}
+    | {stream, cowboy:http_status(), cowboy:http_headers(), map()}.
+
 -define(TIMEOUT, 120_000).
+-define(MAX_BODY, 33_554_432).
+-define(BODY_CHUNK, 1_048_576).
+-define(BODY_PERIOD, 15_000).
+-define(BODY_TIMEOUT, 30_000).
+-define(MAX_HEAP, 16_777_216).
+-define(MAX_OUTPUT, 4096).
+-define(MAX_MODEL, 255).
+-define(MAX_N, 128).
+-define(MAX_LINE, 1_048_576).
+-define(SETTLE_TIMEOUT, 30_000).
+-define(IS_COUNT(N), (is_integer(N) andalso N >= 0)).
+-define(STREAMED, sekisho_streamed).
 -define(VERTEX_ANTHROPIC_VERSION, ~"vertex-2023-10-16").
 
--doc "Register the `{stream, ...}` Nova return-handler. Call once at app start.".
--spec register() -> ok | {error, atom()}.
-register() ->
-    nova_handlers:register_handler(stream, fun ?MODULE:handle_stream/3).
-
--doc "Forward a chat request (Anthropic Messages / OpenAI Chat Completions).".
--spec forward(anthropic | openai, cowboy_req:req()) -> tuple().
-forward(Lane, Req0) ->
-    forward(Lane, chat, Req0).
-
 -doc "Forward a request for a given operation (`chat` or `embeddings`).".
--spec forward(anthropic | openai, chat | embeddings, cowboy_req:req()) -> tuple().
-forward(Lane, Op, Req0) ->
-    {ok, Body, Req1} = cowboy_req:read_body(Req0),
-    case authenticate(Req1) of
+-spec forward(anthropic | openai, chat | embeddings, cowboy_req:req()) -> result().
+forward(Lane, Op, Req) ->
+    case authenticate(Req) of
         {error, _} ->
             {status, 401, json_headers(), json(#{error => ~"invalid api key"})};
         {ok, Key} ->
@@ -57,11 +57,11 @@ forward(Lane, Op, Req0) ->
                     }),
                     {status, 429, json_headers(), json(#{error => ~"token budget exceeded"})};
                 false ->
-                    check_rate_limit(Lane, Op, Key, Body)
+                    check_rate_limit(Lane, Op, Key, Req)
             end
     end.
 
-check_rate_limit(Lane, Op, Key, Body) ->
+check_rate_limit(Lane, Op, Key, Req) ->
     KeyId = maps:get(id, Key),
     Rpm = maps:get(rpm_limit, Key, undefined),
     Tpm = maps:get(tpm_limit, Key, undefined),
@@ -69,7 +69,7 @@ check_rate_limit(Lane, Op, Key, Body) ->
         {sekisho_ratelimit:allow_tokens(KeyId, Tpm), sekisho_ratelimit:allow_request(KeyId, Rpm)}
     of
         {ok, ok} ->
-            forward_authorized(Lane, Op, Key, Body);
+            with_body(Lane, Op, Key, Req);
         _ ->
             _ = sekisho_audit:write(#{
                 event => ~"rate_limited",
@@ -79,16 +79,113 @@ check_rate_limit(Lane, Op, Key, Body) ->
             {status, 429, json_headers(), json(#{error => ~"rate limit exceeded"})}
     end.
 
-forward_authorized(Lane, Op, Key, Body) ->
+with_body(Lane, Op, Key, Req) ->
+    _ = process_flag(max_heap_size, heap_cap()),
+    case read_body(Req) of
+        {ok, Body} ->
+            with_request(Lane, Op, Key, Body);
+        {error, too_large} ->
+            {status, 413, json_headers(), json(#{error => ~"request body too large"})};
+        {error, timeout} ->
+            {status, 408, json_headers(), json(#{error => ~"request body timeout"})};
+        {error, bad_body} ->
+            bad_request(~"invalid request body")
+    end.
+
+with_request(Lane, Op, Key, Body) ->
+    case decode(Body) of
+        {ok, #{~"model" := Model}} when not is_binary(Model); byte_size(Model) > ?MAX_MODEL ->
+            bad_request(~"invalid model");
+        {ok, #{~"stream_options" := Opts}} when not is_map(Opts), Opts =/= null ->
+            bad_request(~"invalid stream_options");
+        {ok, #{~"stream" := Stream}} when not is_boolean(Stream) ->
+            bad_request(~"invalid stream");
+        {ok, #{~"n" := N}} when not is_integer(N); N < 1; N > ?MAX_N ->
+            bad_request(~"invalid n");
+        {ok, BodyMap} ->
+            forward_authorized(Lane, Op, Key, BodyMap);
+        error ->
+            bad_request(~"invalid json")
+    end.
+
+decode(Body) ->
+    try json:decode(Body) of
+        Map when is_map(Map) -> {ok, Map};
+        _ -> error
+    catch
+        error:_ -> error
+    end.
+
+bad_request(Message) ->
+    {status, 400, json_headers(), json(#{error => Message})}.
+
+%% Kills the request process, freeing its heap, before a dense JSON body decodes
+%% into gigabytes of terms. 16 Mi words is 128 MiB on a 64-bit VM.
+heap_cap() ->
+    #{size => ?MAX_HEAP, kill => true, error_logger => false}.
+
+-doc """
+Read the request body in bounded chunks, refusing more than `max_body_bytes`
+(default 32 MiB). A declared `content-length` over the limit is refused before
+any byte is read. The whole body must arrive within `body_timeout_ms` (default
+30 s), however slowly it trickles in.
+""".
+-spec read_body(cowboy_req:req()) -> {ok, binary()} | {error, too_large | timeout | bad_body}.
+read_body(Req) ->
+    Max = max_body(),
+    case cowboy_req:body_length(Req) of
+        Len when is_integer(Len), Len > Max ->
+            {error, too_large};
+        _ ->
+            Deadline = erlang:monotonic_time(millisecond) + body_timeout(),
+            try
+                read_chunks(Req, Max, Deadline, [])
+            catch
+                exit:timeout -> {error, timeout};
+                exit:{request_error, payload_too_large, _} -> {error, too_large};
+                exit:{request_error, _, _} -> {error, bad_body}
+            end
+    end.
+
+max_body() ->
+    case application:get_env(sekisho, max_body_bytes) of
+        {ok, Max} when is_integer(Max), Max >= 0 -> Max;
+        _ -> ?MAX_BODY
+    end.
+
+body_timeout() ->
+    case application:get_env(sekisho, body_timeout_ms) of
+        {ok, Ms} when is_integer(Ms), Ms > 0 -> Ms;
+        _ -> ?BODY_TIMEOUT
+    end.
+
+-spec read_chunks(cowboy_req:req(), non_neg_integer(), integer(), [binary()]) ->
+    {ok, binary()} | {error, too_large | timeout}.
+read_chunks(Req0, Left, Deadline, Acc) ->
+    case Deadline - erlang:monotonic_time(millisecond) of
+        Remaining when Remaining =< 0 ->
+            {error, timeout};
+        Remaining ->
+            Opts = #{length => min(Left + 1, ?BODY_CHUNK), period => min(?BODY_PERIOD, Remaining)},
+            case cowboy_req:read_body(Req0, Opts) of
+                {_, Data, _} when byte_size(Data) > Left ->
+                    {error, too_large};
+                {ok, Data, _} ->
+                    {ok, iolist_to_binary([lists:reverse(Acc), Data])};
+                {more, Data, Req} ->
+                    read_chunks(Req, Left - byte_size(Data), Deadline, [Data | Acc])
+            end
+    end.
+
+forward_authorized(Lane, Op, Key, BodyMap) ->
     {ok, Upstream} = sekisho_upstreams:get(maps:get(upstream_id, Key)),
     Format = atom_to_binary(Lane),
     case sekisho_upstreams:resolve(Upstream) of
         {ok, #{base_url := BaseUrl, auth_mode := AuthMode, headers := AuthHeaders}} ->
-            BodyMap = json:decode(Body),
             Model = maps:get(~"model", BodyMap, ~"unknown"),
             %% Only chat streams; embeddings have no streaming semantics.
             Stream = (maps:get(~"stream", BodyMap, false) =:= true) andalso Op =:= chat,
-            Sent = rewrite_body(Format, AuthMode, BodyMap, Stream),
+            Sent = rewrite_body(Format, AuthMode, output_cap(Format, Op, BodyMap), Stream),
             Url = target_url(Format, Op, AuthMode, BaseUrl, Sent, Stream),
             case Stream of
                 true ->
@@ -108,29 +205,120 @@ forward_authorized(Lane, Op, Key, Body) ->
             {status, 502, json_headers(), json(#{error => ~"upstream unavailable"})}
     end.
 
+%% Every chat request reaches the upstream with an output cap, so a stream the
+%% client abandons is always charged at least that cap (see `sse_usage/4`).
+%% Anthropic requires `max_tokens`; the OpenAI format makes it optional.
+output_cap(~"openai", chat, Body) ->
+    case output_caps(Body) of
+        [] -> Body#{~"max_completion_tokens" => default_max_output()};
+        _ -> Body
+    end;
+output_cap(_Format, _Op, Body) ->
+    Body.
+
+-spec output_caps(map()) -> [pos_integer()].
+output_caps(Body) ->
+    Caps = maps:with([~"max_tokens", ~"max_completion_tokens"], Body),
+    [N || N <- maps:values(Caps), is_integer(N), N > 0].
+
+default_max_output() ->
+    case application:get_env(sekisho, default_max_output_tokens) of
+        {ok, N} when is_integer(N), N > 0 -> N;
+        _ -> ?MAX_OUTPUT
+    end.
+
 %% --- non-streaming forward ---
 
+%% The request and its accounting run in an unlinked worker: a client that
+%% disconnects kills the request process, not the worker, so a completed
+%% upstream call is still charged.
 do_request(Format, Op, Key, Model, Url, AuthHeaders, BodyMap) ->
     ensure_started(),
-    Request = {
-        binary_to_list(Url),
-        http_headers(AuthHeaders),
-        "application/json",
-        iolist_to_binary(json:encode(BodyMap))
-    },
+    Encoded = iolist_to_binary(json:encode(BodyMap)),
+    Request = {binary_to_list(Url), http_headers(AuthHeaders), "application/json", Encoded},
+    Estimate = estimate(Op, BodyMap, Encoded),
+    Caller = self(),
+    Tag = make_ref(),
+    {Pid, Mon} = spawn_monitor(fun() ->
+        _ = process_flag(max_heap_size, heap_cap()),
+        Caller ! {Tag, request(Format, Op, Key, Model, Estimate, Request)}
+    end),
+    receive
+        {Tag, Result} ->
+            demonitor(Mon, [flush]),
+            Result;
+        {'DOWN', Mon, process, Pid, Reason} ->
+            ?LOG_ERROR(#{event => upstream_request_crashed, reason => reason_tag(Reason)}),
+            {status, 502, json_headers(), json(#{error => ~"upstream error"})}
+    end.
+
+request(Format, Op, Key, Model, Estimate, Request) ->
     HttpOpts = [{timeout, ?TIMEOUT}, {ssl, sekisho_http:ssl_opts()}],
     case request_with_retries(Request, HttpOpts, 1) of
         {ok, {{_, 200, _}, _RespHeaders, RespBody}} ->
-            Usage = usage(Format, Op, json:decode(RespBody)),
-            _ = sekisho_ledger:record(Key, Model, Usage),
-            _ = sekisho_ratelimit:add_tokens(maps:get(id, Key), total_tokens(Usage)),
+            account(Key, Model, response_usage(Format, Op, Key, Model, Estimate, RespBody)),
             {status, 200, json_headers(), RespBody};
         {ok, {{_, Code, _}, _RespHeaders, RespBody}} ->
             {status, Code, json_headers(), upstream_error_body(Code, RespBody)};
         {error, Reason} ->
-            ?LOG_ERROR(#{event => upstream_request_failed, reason => Reason}),
+            ?LOG_ERROR(#{event => upstream_request_failed, reason => reason_tag(Reason)}),
             {status, 502, json_headers(), json(#{error => ~"upstream error"})}
     end.
+
+%% A 200 whose usage cannot be read is charged the estimate made before the
+%% request, and audited.
+response_usage(Format, Op, Key, Model, Estimate, RespBody) ->
+    case decoded_usage(Format, Op, RespBody) of
+        {ok, Usage} -> Usage;
+        error -> estimated(Key, Model, Estimate)
+    end.
+
+%% Decoded in its own capped process, so a body too large to decode even
+%% without its arrays falls back to the estimate instead of killing the worker.
+%% A decode error is caught, so no crash report carries response bytes.
+decoded_usage(Format, Op, RespBody) ->
+    Caller = self(),
+    Tag = make_ref(),
+    {Pid, Mon} = spawn_monitor(fun() ->
+        _ = process_flag(max_heap_size, heap_cap()),
+        Result =
+            try
+                usage(Format, Op, usage_only(RespBody))
+            catch
+                error:_ -> error
+            end,
+        Caller ! {Tag, Result}
+    end),
+    receive
+        {Tag, Result} ->
+            demonitor(Mon, [flush]),
+            Result;
+        {'DOWN', Mon, process, Pid, _} ->
+            error
+    end.
+
+estimated(#{id := KeyId} = Key, Model, #{input := In, output := Out} = Estimate) ->
+    ?LOG_WARNING(#{event => usage_estimated, virtual_key_id => KeyId}),
+    _ =
+        try
+            sekisho_audit:write(#{
+                event => ~"usage_estimated",
+                virtual_key_id => KeyId,
+                team => maps:get(team, Key),
+                model => Model,
+                detail => #{input_tokens => In, output_tokens => Out}
+            })
+        catch
+            _:_ -> ok
+        end,
+    Estimate.
+
+%% Charged when the real usage is unknown: the request body's bytes divided by
+%% four as input, and the output cap as output. Embeddings produce no output.
+estimate(chat, Body, Encoded) ->
+    usage_map(byte_size(Encoded) div 4, max_output(Body, 0));
+estimate(embeddings, _Body, Encoded) ->
+    usage_map(byte_size(Encoded) div 4, 0).
 
 %% Bounded retry on transport errors and retryable statuses (429, 5xx) with
 %% exponential backoff + jitter. The forward is an idempotent re-send of the same
@@ -167,23 +355,36 @@ retry_config() ->
 
 %% --- streaming forward (true SSE passthrough) ---
 
--doc "Nova `{stream, ...}` return-handler. Holds the connection; never returns on success.".
-handle_stream({stream, Code, Headers, Spec}, _Callback, Req0) ->
+-doc """
+Serve a `{stream, Code, Headers, Spec}` from `forward/3`: relay the upstream SSE
+stream to the client and return the finished `Req`. Upstream errors before the
+first chunk are replied to with a buffered status. Nothing raises once the
+stream has started, except the exit that ends the process when the client goes
+away; the upstream request is cancelled and the partial usage accounted first
+(see `sse_usage/4`).
+""".
+-spec stream(cowboy:http_status(), cowboy:http_headers(), map(), cowboy_req:req()) ->
+    cowboy_req:req().
+stream(Code, Headers, Spec, Req0) ->
     ensure_started(),
-    #{url := Url, auth_headers := AuthHeaders, body := Body} = Spec,
+    #{url := Url, auth_headers := AuthHeaders, body := Body, key := Key, model := Model} = Spec,
+    Encoded = iolist_to_binary(json:encode(Body)),
     Request = {
         binary_to_list(Url),
         [{"accept", "text/event-stream"} | http_headers(AuthHeaders)],
         "application/json",
-        iolist_to_binary(json:encode(Body))
+        Encoded
     },
     HttpOpts = [{timeout, ?TIMEOUT}, {ssl, sekisho_http:ssl_opts()}],
     AsyncOpts = [{sync, false}, {stream, self}, {body_format, binary}],
+    _ = process_flag(trap_exit, true),
     case httpc:request(post, Request, HttpOpts, AsyncOpts) of
         {ok, ReqId} ->
-            await_first(ReqId, Code, Headers, Req0, Spec);
+            Estimate = estimate(chat, Body, Encoded),
+            Guard = guard(ReqId, Key, Model, Estimate),
+            await_first(ReqId, Code, Headers, Req0, Spec#{estimate => Estimate, guard => Guard});
         {error, Reason} ->
-            ?LOG_ERROR(#{event => upstream_stream_failed, reason => Reason}),
+            ?LOG_ERROR(#{event => upstream_stream_failed, reason => reason_tag(Reason)}),
             error_reply(Req0, 502, ~"upstream error")
     end.
 
@@ -191,59 +392,179 @@ handle_stream({stream, Code, Headers, Spec}, _Callback, Req0) ->
 await_first(ReqId, Code, Headers, Req0, Spec) ->
     receive
         {http, {ReqId, stream_start, _Hdrs}} ->
+            put(?STREAMED, true),
             Req = cowboy_req:stream_reply(Code, Headers, Req0),
-            relay(ReqId, Req, Spec, <<>>);
+            relay(ReqId, Req, Spec, sse_new());
         {http, {ReqId, {{_, UpCode, _}, _Hdrs, UpBody}}} ->
             %% Non-2xx: httpc does not stream it. Pass the provider status + body
-            %% through as a normal buffered reply (masked when configured).
+            %% through as a buffered reply (masked when configured).
+            release(Spec),
             passthrough_reply(Req0, UpCode, upstream_error_body(UpCode, UpBody));
         {http, {ReqId, {error, Reason}}} ->
-            ?LOG_ERROR(#{event => upstream_stream_error, reason => Reason}),
-            error_reply(Req0, 502, ~"upstream error")
+            release(Spec),
+            ?LOG_ERROR(#{event => upstream_stream_error, reason => reason_tag(Reason)}),
+            error_reply(Req0, 502, ~"upstream error");
+        {'EXIT', _, Why} ->
+            disconnected(ReqId, Spec, sse_new(), Why)
     after ?TIMEOUT ->
         _ = httpc:cancel_request(ReqId),
+        release(Spec),
         error_reply(Req0, 504, ~"upstream timeout")
     end.
 
-%% Relay each upstream chunk to the client, accumulating for usage accounting.
-relay(ReqId, Req, Spec, Acc) ->
+%% Relay each upstream chunk to the client, keeping only the usage it reports.
+relay(ReqId, Req, #{format := Format} = Spec, Sse) ->
     receive
         {http, {ReqId, stream, Chunk}} ->
             ok = cowboy_req:stream_body(Chunk, nofin, Req),
-            relay(ReqId, Req, Spec, <<Acc/binary, Chunk/binary>>);
+            relay(ReqId, Req, Spec, sse_scan(Format, Chunk, Sse));
         {http, {ReqId, stream_end, _Hdrs}} ->
             %% Account before fin, so usage is durable before the client sees the
             %% stream complete.
-            account_stream(Spec, Acc),
+            settle(Spec, Sse),
             ok = cowboy_req:stream_body(<<>>, fin, Req),
-            exit(normal);
+            Req;
         {http, {ReqId, {error, Reason}}} ->
-            ?LOG_ERROR(#{event => upstream_stream_interrupted, reason => Reason}),
-            _ = cowboy_req:stream_body(<<>>, fin, Req),
-            exit(normal)
+            ?LOG_ERROR(#{event => upstream_stream_interrupted, reason => reason_tag(Reason)}),
+            settle(Spec, Sse),
+            ok = cowboy_req:stream_body(<<>>, fin, Req),
+            Req;
+        {'EXIT', _, Why} ->
+            disconnected(ReqId, Spec, Sse, Why)
     after ?TIMEOUT ->
         _ = httpc:cancel_request(ReqId),
-        _ = cowboy_req:stream_body(<<>>, fin, Req),
-        exit(normal)
+        settle(Spec, Sse),
+        ok = cowboy_req:stream_body(<<>>, fin, Req),
+        Req
     end.
 
-account_stream(#{format := Format, key := Key, model := Model}, Acc) ->
-    Usage = stream_usage(Format, Acc),
-    _ = sekisho_ledger:record(Key, Model, Usage),
-    _ = sekisho_ratelimit:add_tokens(maps:get(id, Key), total_tokens(Usage)),
+%% The client went away mid-request: stop the upstream generating, charge what
+%% the request may have cost, and end the process.
+-spec disconnected(reference(), map(), sse(), term()) -> no_return().
+disconnected(ReqId, Spec, Sse, Why) ->
+    _ = httpc:cancel_request(ReqId),
+    settle(Spec, Sse),
+    exit(Why).
+
+%% The guard is the only writer of a stream's usage. The request process sends
+%% it the usage to charge; if the request process dies first (a client that
+%% stops reading leaves it blocked in `cowboy_req:stream_body/3` until Cowboy
+%% kills it), the guard cancels the upstream request and charges the estimate
+%% made before the stream started. Messages from one process arrive in order,
+%% so usage sent before a kill is seen before the 'DOWN'. It holds the key row,
+%% the model and the estimate, never the request body or the upstream credential.
+guard(ReqId, Key, Model, Estimate) ->
+    Owner = self(),
+    spawn(fun() ->
+        Ref = monitor(process, Owner),
+        receive
+            {Owner, usage, Usage} ->
+                account(Key, Model, Usage);
+            {Owner, release} ->
+                ok;
+            {'DOWN', Ref, process, Owner, _} ->
+                _ = httpc:cancel_request(ReqId),
+                account(Key, Model, Estimate)
+        end
+    end).
+
+%% Hand the usage to the guard and wait for it to finish writing.
+settle(#{format := Format, key := Key, body := Body, guard := Guard} = Spec, Sse) ->
+    #{estimate := #{input := InEst} = Estimate} = Spec,
+    Usage =
+        try
+            sse_usage(Format, Body, InEst, Sse)
+        catch
+            Class:Reason ->
+                ?LOG_ERROR(#{
+                    event => stream_accounting_failed,
+                    virtual_key_id => maps:get(id, Key),
+                    class => Class,
+                    reason => reason_tag(Reason)
+                }),
+                Estimate
+        end,
+    Mon = monitor(process, Guard),
+    Guard ! {self(), usage, Usage},
+    receive
+        {'DOWN', Mon, process, Guard, _} -> ok
+    after ?SETTLE_TIMEOUT ->
+        demonitor(Mon, [flush]),
+        ok
+    end.
+
+release(#{guard := Guard}) ->
+    Guard ! {self(), release},
     ok.
+
+-doc "Whether this request process has started a streamed response.".
+-spec streamed() -> boolean().
+streamed() ->
+    get(?STREAMED) =:= true.
+
+%% Rate-limit tokens first: they live in ETS and cannot fail on a database
+%% error, so a ledger failure never also frees the TPM window.
+account(#{id := KeyId} = Key, Model, Usage) ->
+    try
+        ok = sekisho_ratelimit:add_tokens(KeyId, total_tokens(Usage)),
+        sekisho_ledger:record(Key, Model, Usage)
+    of
+        ok -> ok;
+        {error, Reason} -> accounting_failed(Key, Model, Usage, error, Reason)
+    catch
+        Class:Reason -> accounting_failed(Key, Model, Usage, Class, Reason)
+    end.
+
+accounting_failed(#{id := KeyId} = Key, Model, Usage, Class, Reason) ->
+    ?LOG_ERROR(#{
+        event => accounting_failed,
+        virtual_key_id => KeyId,
+        class => Class,
+        reason => reason_tag(Reason)
+    }),
+    #{input := In, output := Out, cache_creation := Cc, cache_read := Cr} = Usage,
+    _ =
+        try
+            sekisho_audit:write(#{
+                event => ~"accounting_failed",
+                virtual_key_id => KeyId,
+                team => maps:get(team, Key),
+                model => Model,
+                detail => #{
+                    input_tokens => In,
+                    output_tokens => Out,
+                    cache_creation_tokens => Cc,
+                    cache_read_tokens => Cr
+                }
+            })
+        catch
+            _:_ -> ok
+        end,
+    ok.
+
+-doc """
+A loggable tag for a crash reason: the atom itself, or the leading atom of a
+tagged tuple, else `other`. Reasons can carry the request (and its key) or
+request bytes, so they are never logged whole.
+""".
+-spec reason_tag(term()) -> atom().
+reason_tag(Reason) when is_atom(Reason) -> Reason;
+reason_tag(Reason) when is_tuple(Reason), tuple_size(Reason) > 0 ->
+    case element(1, Reason) of
+        Tag when is_atom(Tag) -> Tag;
+        _ -> other
+    end;
+reason_tag(_) ->
+    other.
 
 total_tokens(#{input := In, output := Out, cache_creation := Cc, cache_read := Cr}) ->
     In + Out + Cc + Cr.
 
-%% Buffered reply built without stream_reply, so Nova's render_response replies.
 error_reply(Req0, Code, Message) ->
     passthrough_reply(Req0, Code, json(#{error => Message})).
 
 passthrough_reply(Req0, Code, Body) ->
-    Req1 = cowboy_req:set_resp_headers(json_headers(), Req0),
-    Req2 = cowboy_req:set_resp_body(Body, Req1#{resp_status_code => Code}),
-    {ok, Req2}.
+    cowboy_req:reply(Code, json_headers(), Body, Req0).
 
 %% --- auth ---
 
@@ -293,7 +614,11 @@ rewrite_body(~"anthropic", ~"gcp_oauth", Body, _Stream) ->
     (maps:remove(~"model", Body))#{~"anthropic_version" => ?VERTEX_ANTHROPIC_VERSION};
 rewrite_body(~"openai", _AuthMode, Body, true) ->
     %% Without this, Gemini's OpenAI-compat stream omits the final usage chunk.
-    Opts = maps:get(~"stream_options", Body, #{}),
+    Opts =
+        case maps:get(~"stream_options", Body, #{}) of
+            #{} = Map -> Map;
+            null -> #{}
+        end,
     Body#{~"stream_options" => Opts#{~"include_usage" => true}};
 rewrite_body(_Format, _AuthMode, Body, _Stream) ->
     Body.
@@ -305,76 +630,163 @@ Pull a usage map from a decoded (non-stream) provider response. The map carries
 `input`, `output`, and the two Anthropic prompt-cache counters
 (`cache_creation`, `cache_read`); cache counters are 0 for providers that do not
 report them. Embeddings responses carry only `prompt_tokens` (no completion), so
-output is 0.
+output is 0. `error` when the response reports no usable counters.
 """.
--spec usage(binary(), chat | embeddings, map()) -> sekisho_ledger:usage().
-usage(~"anthropic", chat, #{~"usage" := #{~"input_tokens" := In, ~"output_tokens" := Out} = U}) ->
-    #{
+-spec usage(binary(), chat | embeddings, term()) -> {ok, sekisho_ledger:usage()} | error.
+usage(~"anthropic", chat, #{~"usage" := #{~"input_tokens" := In, ~"output_tokens" := Out} = U}) when
+    ?IS_COUNT(In), ?IS_COUNT(Out)
+->
+    {ok, #{
         input => In,
         output => Out,
-        cache_creation => maps:get(~"cache_creation_input_tokens", U, 0),
-        cache_read => maps:get(~"cache_read_input_tokens", U, 0)
-    };
-usage(~"openai", chat, #{~"usage" := #{~"prompt_tokens" := In, ~"completion_tokens" := Out}}) ->
-    usage_map(In, Out);
-usage(~"openai", embeddings, #{~"usage" := #{~"prompt_tokens" := In}}) ->
-    usage_map(In, 0);
+        cache_creation => count(~"cache_creation_input_tokens", U),
+        cache_read => count(~"cache_read_input_tokens", U)
+    }};
+usage(~"openai", chat, #{~"usage" := #{~"prompt_tokens" := In, ~"completion_tokens" := Out}}) when
+    ?IS_COUNT(In), ?IS_COUNT(Out)
+->
+    {ok, usage_map(In, Out)};
+usage(~"openai", embeddings, #{~"usage" := #{~"prompt_tokens" := In}}) when ?IS_COUNT(In) ->
+    {ok, usage_map(In, 0)};
 usage(_Format, _Op, _Other) ->
-    usage_map(0, 0).
+    error.
 
 usage_map(In, Out) ->
     #{input => In, output => Out, cache_creation => 0, cache_read => 0}.
 
--doc """
-Pull a usage map from an accumulated SSE stream body. OpenAI puts the counters in
-the final usage chunk; Anthropic splits them across `message_start` (input and
-prompt-cache counters) and the last `message_delta` (output).
-""".
--spec stream_usage(binary(), binary()) -> sekisho_ledger:usage().
-stream_usage(~"openai", Body) ->
-    usage(~"openai", chat, last_with_usage(sse_objects(Body), #{}));
-stream_usage(~"anthropic", Body) ->
-    Objects = sse_objects(Body),
-    {In, Cc, Cr} = anthropic_input(Objects),
-    #{
-        input => In,
-        output => anthropic_output(Objects, 0),
-        cache_creation => Cc,
-        cache_read => Cr
-    };
-stream_usage(_Format, _Body) ->
-    usage_map(0, 0).
-
-sse_objects(Body) ->
-    [decode_data(L) || L <- binary:split(Body, ~"\n", [global]), is_data_line(L)].
-
-is_data_line(<<"data:", _/binary>>) -> true;
-is_data_line(_) -> false.
-
-decode_data(<<"data:", Rest/binary>>) ->
-    try
-        json:decode(string:trim(Rest))
-    catch
-        _:_ -> #{}
+count(Name, Map) ->
+    case maps:get(Name, Map, 0) of
+        N when ?IS_COUNT(N) -> N;
+        _ -> 0
     end.
 
-last_with_usage([], Acc) -> Acc;
-last_with_usage([#{~"usage" := U} = Obj | Rest], _Acc) when is_map(U) -> last_with_usage(Rest, Obj);
-last_with_usage([_ | Rest], Acc) -> last_with_usage(Rest, Acc).
+-doc """
+Decode a JSON document keeping only what usage can be read from: every array
+decodes to `[]` and every float to `0`, so content, embeddings and logprobs are
+never built as terms. Raises on anything that is not a single JSON value.
+""".
+-spec usage_only(binary()) -> term().
+usage_only(Bin) ->
+    Decoders = #{
+        array_start => fun(_) -> [] end,
+        array_push => fun(_, Acc) -> Acc end,
+        array_finish => fun(_, Old) -> {[], Old} end,
+        float => fun(_) -> 0 end
+    },
+    {Term, ok, <<>>} = json:decode(Bin, ok, Decoders),
+    Term.
 
-anthropic_input([#{~"message" := #{~"usage" := #{~"input_tokens" := N} = U}} | _]) ->
-    {N, maps:get(~"cache_creation_input_tokens", U, 0), maps:get(~"cache_read_input_tokens", U, 0)};
-anthropic_input([_ | Rest]) ->
-    anthropic_input(Rest);
-anthropic_input([]) ->
-    {0, 0, 0}.
+%% --- streamed usage ---
 
-anthropic_output([#{~"usage" := #{~"output_tokens" := M}} | Rest], _Acc) ->
-    anthropic_output(Rest, M);
-anthropic_output([_ | Rest], Acc) ->
-    anthropic_output(Rest, Acc);
-anthropic_output([], Acc) ->
-    Acc.
+-type sse() :: #{
+    carry := binary() | skip,
+    seen := #{
+        input => {non_neg_integer(), non_neg_integer(), non_neg_integer()},
+        output => non_neg_integer()
+    },
+    bytes := non_neg_integer()
+}.
+
+-doc """
+A stream's usage state: the counters seen so far, the bytes relayed, and the
+unterminated last line. The stream body itself is never kept.
+""".
+-spec sse_new() -> sse().
+sse_new() ->
+    #{carry => <<>>, seen => #{}, bytes => 0}.
+
+-doc """
+Fold one upstream chunk into the usage state. Only complete `data:` lines that
+mention `"usage"` are decoded, with `usage_only/1`. A line longer than 1 MiB is
+skipped, not decoded. OpenAI reports both counters in its usage chunk (the last
+one wins); Anthropic reports input and prompt-cache counters in
+`message_start` and output in each `message_delta` (the last one wins).
+""".
+-spec sse_scan(binary(), binary(), sse()) -> sse().
+sse_scan(Format, Chunk, #{carry := Carry, seen := Seen, bytes := Bytes} = Sse) ->
+    {Rest, Seen1} = lines(Format, Carry, Chunk, Seen),
+    Sse#{carry := Rest, seen := Seen1, bytes := Bytes + byte_size(Chunk)}.
+
+lines(Format, Carry, Chunk, Seen) ->
+    case binary:split(Chunk, ~"\n") of
+        [Partial] ->
+            {append(Carry, Partial), Seen};
+        [Tail, Rest] ->
+            lines(Format, <<>>, Rest, line(Format, append(Carry, Tail), Seen))
+    end.
+
+append(skip, _Data) ->
+    skip;
+append(Carry, Data) when byte_size(Carry) + byte_size(Data) > ?MAX_LINE ->
+    skip;
+append(Carry, Data) ->
+    <<Carry/binary, Data/binary>>.
+
+line(Format, <<"data:", Data/binary>>, Seen) ->
+    case binary:match(Data, ~"\"usage\"") of
+        nomatch ->
+            Seen;
+        _ ->
+            try usage_only(Data) of
+                Obj -> seen(Format, Obj, Seen)
+            catch
+                error:_ -> Seen
+            end
+    end;
+line(_Format, _Line, Seen) ->
+    Seen.
+
+seen(~"anthropic", #{~"message" := #{~"usage" := #{~"input_tokens" := In} = U}}, Seen) when
+    ?IS_COUNT(In)
+->
+    Input = {In, count(~"cache_creation_input_tokens", U), count(~"cache_read_input_tokens", U)},
+    maps:merge(#{input => Input}, Seen);
+seen(~"anthropic", #{~"usage" := #{~"output_tokens" := Out}}, Seen) when ?IS_COUNT(Out) ->
+    Seen#{output => Out};
+seen(~"openai", #{~"usage" := #{~"prompt_tokens" := In, ~"completion_tokens" := Out}}, Seen) when
+    ?IS_COUNT(In), ?IS_COUNT(Out)
+->
+    Seen#{input => {In, 0, 0}, output => Out};
+seen(_Format, _Obj, Seen) ->
+    Seen.
+
+-doc """
+Usage to charge for a stream, finished or cut short. Counters the stream
+reported are used as-is. An unreported output count is charged as the request's
+`max_tokens` or `max_completion_tokens` (the larger when both are set), else as
+the relayed bytes divided by four or `default_max_output_tokens`, whichever is
+larger, times `n`; an unreported input count as `InputEstimate`, the request
+body's bytes divided by four. Both fallbacks overestimate on purpose: a stream
+that hides its usage or is abandoned must never be cheaper than one that
+reports it.
+""".
+-spec sse_usage(binary(), map(), non_neg_integer(), sse()) -> sekisho_ledger:usage().
+sse_usage(Format, Body, InputEstimate, #{carry := Carry, seen := Seen0, bytes := Bytes}) ->
+    Seen =
+        case Carry of
+            skip -> Seen0;
+            _ -> line(Format, Carry, Seen0)
+        end,
+    {In, Cc, Cr} = maps:get(input, Seen, {InputEstimate, 0, 0}),
+    #{
+        input => In,
+        output => maps:get(output, Seen, max_output(Body, Bytes)),
+        cache_creation => Cc,
+        cache_read => Cr
+    }.
+
+max_output(Body, Bytes) ->
+    N = choices(Body),
+    case largest(output_caps(Body), 0) of
+        0 -> max(Bytes div 4, default_max_output() * N);
+        Cap -> Cap * N
+    end.
+
+largest([], Max) -> Max;
+largest([N | Rest], Max) -> largest(Rest, max(N, Max)).
+
+choices(#{~"n" := N}) when is_integer(N), N > 0 -> N;
+choices(_Body) -> 1.
 
 %% --- helpers ---
 

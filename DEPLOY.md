@@ -29,6 +29,23 @@ Non-2xx upstream bodies pass through to the client by default. To mask them with
 a generic body (status preserved), set `{sekisho, [{mask_upstream_errors, true}]}`
 in the release config.
 
+Request bodies on the gateway lanes are capped at 32 MiB; a larger body gets a
+413 before it is buffered. Change the cap with
+`{sekisho, [{max_body_bytes, Bytes}]}`. The whole body must arrive within 30 s,
+however slowly it trickles in, or the request gets a 408; change it with
+`{sekisho, [{body_timeout_ms, Ms}]}`.
+
+An OpenAI-format chat request that sets neither `max_completion_tokens` nor
+`max_tokens` is sent upstream with `max_completion_tokens` set to 4096, so a
+stream the client abandons can be charged that cap. Change it with
+`{sekisho, [{default_max_output_tokens, N}]}`. See
+[ADR 0012](docs/adr/0012-chat-lanes-plain-cowboy-handler.md).
+
+The two chat lanes are served by a Cowboy middleware listed in
+`cowboy_configuration`'s `middleware_handlers` in `sys.config`. A custom
+`sys.config` must keep that list, `sekisho_stream_handler` first, or
+`/anthropic/v1/messages` and `/openai/v1/chat/completions` answer 404.
+
 To record per-request cost, set a per-model price table (micros per one million
 tokens) in the release config; unpriced models record at cost 0 and are logged
 (see [ADR 0008](docs/adr/0008-cost-in-currency.md)):
