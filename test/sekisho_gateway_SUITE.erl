@@ -27,7 +27,9 @@
     tpm_limit_enforced/1,
     audit_chain_verifies/1,
     audit_chain_detects_tamper/1,
-    no_body_bytes_reach_ledger_or_audit/1
+    no_body_bytes_reach_ledger_or_audit/1,
+    vertex_model_in_path/1,
+    steering_models_refused/1
 ]).
 
 -include_lib("common_test/include/ct.hrl").
@@ -63,7 +65,9 @@ all() ->
         tpm_limit_enforced,
         audit_chain_verifies,
         audit_chain_detects_tamper,
-        no_body_bytes_reach_ledger_or_audit
+        no_body_bytes_reach_ledger_or_audit,
+        vertex_model_in_path,
+        steering_models_refused
     ].
 
 init_per_suite(Config) ->
@@ -606,6 +610,83 @@ no_body_bytes_reach_ledger_or_audit(Config) ->
     {ok, AuditRows} = sekisho_repo:all(kura_query:from(sekisho_audit_schema)),
     ?assertEqual([], [R || R <- UsageRows, contains_marker(R, Marker)]),
     ?assertEqual([], [R || R <- AuditRows, contains_marker(R, Marker)]).
+
+vertex_model_in_path(Config) ->
+    {ok, UpId} = sekisho_upstreams:create(vertex(~"vertex-ok", Config)),
+    {ok, #{token := Token}} = sekisho_keys:issue(~"team-vx", UpId, infinity),
+    {Code, _} = post("/anthropic/v1/messages", Token, #{
+        ~"model" => ~"claude-x@20250101", ~"messages" => [], ~"max_tokens" => 5
+    }),
+    ?assertEqual(200, Code),
+    ?assertEqual(
+        [{{vertex, ~"/publishers/anthropic/models/claude-x@20250101:rawPredict"}, 1}],
+        ets:match_object(sekisho_stub_state, {{vertex, '_'}, '_'})
+    ).
+
+steering_models_refused(Config) ->
+    {ok, VertexId} = sekisho_upstreams:create(vertex(~"vertex-steer", Config)),
+    {ok, ApiKeyId} = sekisho_upstreams:create(#{
+        name => ~"steer-api-key",
+        format => ~"anthropic",
+        base_url => ~"https://127.0.0.1:1",
+        auth_mode => ~"api_key",
+        credential => ~"sk-x"
+    }),
+    {ok, #{token := Vertex}} = sekisho_keys:issue(~"team-steer", VertexId, infinity),
+    {ok, #{token := ApiKey}} = sekisho_keys:issue(~"team-steer", ApiKeyId, infinity),
+    Upstream = fun() ->
+        {
+            ets:lookup(sekisho_stub_state, token_requests),
+            ets:match_object(sekisho_stub_state, {{vertex, '_'}, '_'})
+        }
+    end,
+    Before = Upstream(),
+    Models = [
+        ~"claude-x/../../evil",
+        ~"claude-x?alt=json",
+        ~"claude-x#frag",
+        ~"..",
+        ~"claude..x",
+        ~"",
+        binary:copy(~"m", 129),
+        42
+    ],
+    [
+        ?assertEqual(
+            {400, #{~"error" => ~"invalid model"}},
+            decoded(post(Path, Token, #{~"model" => Model, ~"messages" => []}))
+        )
+     || Model <- Models,
+        {Path, Token} <- [
+            {"/anthropic/v1/messages", Vertex},
+            {"/anthropic/v1/messages", ApiKey}
+        ]
+    ],
+    ?assertEqual(
+        {400, #{~"error" => ~"invalid model"}},
+        decoded(post("/anthropic/v1/messages", ApiKey, #{~"messages" => []}))
+    ),
+    ?assertEqual(Before, Upstream()).
+
+vertex(Name, Config) ->
+    Base = ?config(stub_base, Config),
+    Key = public_key:generate_key({rsa, 2048, 65537}),
+    Pem = public_key:pem_encode([public_key:pem_entry_encode('RSAPrivateKey', Key)]),
+    Sa = #{
+        ~"client_email" => ~"svc@proj.iam.gserviceaccount.com",
+        ~"token_uri" => <<Base/binary, "/token">>,
+        ~"private_key" => Pem
+    },
+    #{
+        name => Name,
+        format => ~"anthropic",
+        base_url => Base,
+        auth_mode => ~"gcp_oauth",
+        credential => iolist_to_binary(json:encode(Sa))
+    }.
+
+decoded({Code, Body}) ->
+    {Code, json:decode(Body)}.
 
 contains_marker(Row, Marker) ->
     Flat = iolist_to_binary(io_lib:format("~p", [Row])),

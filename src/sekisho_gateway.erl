@@ -25,6 +25,7 @@ This mirrors the `gakudan_liveboard_sse` pattern (see novaframework/nova#387).
 -export([forward/2, forward/3, register/0, handle_stream/3]).
 %% Pure helpers, exported for unit tests.
 -export([key_from_headers/1, target_url/6, rewrite_body/4, usage/3, stream_usage/2]).
+-export([valid_model/1]).
 -export([upstream_error_body/2, retryable/1]).
 
 -define(TIMEOUT, 120_000).
@@ -80,16 +81,24 @@ check_rate_limit(Lane, Op, Key, Body) ->
     end.
 
 forward_authorized(Lane, Op, Key, Body) ->
+    BodyMap = json:decode(Body),
+    Model = maps:get(~"model", BodyMap, undefined),
+    case valid_model(Model) of
+        true ->
+            forward_model(Lane, Op, Key, BodyMap, Model);
+        false ->
+            {status, 400, json_headers(), json(#{error => ~"invalid model"})}
+    end.
+
+forward_model(Lane, Op, Key, BodyMap, Model) ->
     {ok, Upstream} = sekisho_upstreams:get(maps:get(upstream_id, Key)),
     Format = atom_to_binary(Lane),
     case sekisho_upstreams:resolve(Upstream) of
         {ok, #{base_url := BaseUrl, auth_mode := AuthMode, headers := AuthHeaders}} ->
-            BodyMap = json:decode(Body),
-            Model = maps:get(~"model", BodyMap, ~"unknown"),
             %% Only chat streams; embeddings have no streaming semantics.
             Stream = (maps:get(~"stream", BodyMap, false) =:= true) andalso Op =:= chat,
             Sent = rewrite_body(Format, AuthMode, BodyMap, Stream),
-            Url = target_url(Format, Op, AuthMode, BaseUrl, Sent, Stream),
+            Url = target_url(Format, Op, AuthMode, BaseUrl, BodyMap, Stream),
             case Stream of
                 true ->
                     {stream, 200, sse_headers(), #{
@@ -285,6 +294,33 @@ target_url(~"anthropic", chat, ~"gcp_oauth", Base, Body, Stream) ->
             false -> ~":rawPredict"
         end,
     <<Base/binary, "/publishers/anthropic/models/", Model/binary, Action/binary>>.
+
+-doc """
+Whether a request's `model` is safe to forward: 1 to 128 of `A-Z a-z 0-9 . _ @ -`
+and no `..`. Vertex puts the model in the URL path of a request that carries the
+operator's GCP token, so anything else could steer the path or query on the
+Vertex host.
+""".
+-spec valid_model(term()) -> boolean().
+valid_model(Model) when is_binary(Model), byte_size(Model) >= 1, byte_size(Model) =< 128 ->
+    model_chars(Model) andalso binary:match(Model, ~"..") =:= nomatch;
+valid_model(_Model) ->
+    false.
+
+model_chars(<<C, Rest/binary>>) when
+    (C >= $a andalso C =< $z);
+    (C >= $A andalso C =< $Z);
+    (C >= $0 andalso C =< $9);
+    C =:= $.;
+    C =:= $_;
+    C =:= $@;
+    C =:= $-
+->
+    model_chars(Rest);
+model_chars(<<>>) ->
+    true;
+model_chars(_) ->
+    false.
 
 -doc "Rewrite the request body only as the upstream requires.".
 -spec rewrite_body(binary(), binary(), map(), boolean()) -> map().

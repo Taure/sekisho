@@ -169,3 +169,30 @@ upstream_error_masked_when_enabled_test() ->
     after
         application:unset_env(sekisho, mask_upstream_errors)
     end.
+
+%% --- valid_model ---
+
+valid_model_test() ->
+    [
+        ?assert(sekisho_gateway:valid_model(M))
+     || M <- [~"claude-sonnet-4-5@20250929", ~"gpt-4.1", ~"text_embed", binary:copy(~"m", 128)]
+    ].
+
+invalid_model_test() ->
+    [
+        ?assertNot(sekisho_gateway:valid_model(M))
+     || M <- [
+            ~"a/b",
+            ~"a?b",
+            ~"a#b",
+            ~"..",
+            ~"a..b",
+            ~"a b",
+            ~"a%2Fb",
+            ~"a:b",
+            ~"",
+            binary:copy(~"m", 129),
+            undefined,
+            42
+        ]
+    ].
