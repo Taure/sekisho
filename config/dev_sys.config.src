@@ -31,11 +31,9 @@
         {json_lib, json}
     ]},
     {kura, [
-        {dialect, kura_dialect_pg},
         {repos, #{
             sekisho_repo => #{
-                pool_module => kura_pool_pgo,
-                driver_module => kura_driver_pgo,
+                backend => kura_backend_postgres,
                 database => ~"sekisho_test",
                 host => ~"localhost",
                 port => 5556,

@@ -13,11 +13,9 @@
         public_key,
         ssl,
         inets,
-        %% pgo + kura_postgres must start before kura: kura is driver-agnostic
-        %% and starts its pools at boot, which needs the pgo pool supervisor up.
-        pgo,
-        kura_postgres,
+        minato,
         kura,
+        kura_postgres,
         nova
     ]},
     {env, []},

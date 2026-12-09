@@ -32,16 +32,14 @@
         {plugins, []}
     ]},
     {kura, [
-        {dialect, kura_dialect_pg},
         {repos, #{
             sekisho_repo => #{
-                pool_module => kura_pool_pgo,
-                driver_module => kura_driver_pgo,
+                backend => kura_backend_postgres,
                 database => ~"${SEKISHO_DB}",
                 host => ~"${SEKISHO_DB_HOST}",
                 port => ${SEKISHO_DB_PORT},
                 user => ~"${SEKISHO_DB_USER}",
-                password => ~"${SEKISHO_DB_PASSWORD}",
+                password => {env, "SEKISHO_DB_PASSWORD"},
                 pool_size => 10
             }
         }}

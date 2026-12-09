@@ -18,7 +18,7 @@ docker run -p 8080:8080 \
 
 | Variable | Required | Notes |
 | --- | --- | --- |
-| `SEKISHO_DB`, `SEKISHO_DB_HOST`, `SEKISHO_DB_PORT`, `SEKISHO_DB_USER`, `SEKISHO_DB_PASSWORD` | yes | Postgres connection. |
+| `SEKISHO_DB`, `SEKISHO_DB_HOST`, `SEKISHO_DB_PORT`, `SEKISHO_DB_USER`, `SEKISHO_DB_PASSWORD` | yes | Postgres connection. The password is read from the environment on each connection attempt, never written into `sys.config`. |
 | `SEKISHO_MASTER_KEY` | yes | 32-byte hex (or base64); encrypts provider creds at rest. Generate once, keep it. |
 | `SEKISHO_ADMIN_TOKEN` | yes | bearer token guarding `/admin/*`. |
 | `PORT` | no | listener port (default 8080). |
@@ -40,8 +40,8 @@ tokens) in the release config; unpriced models record at cost 0 and are logged
 ```erlang
 {sekisho, [
   {pricing, #{
-    ~"claude-sonnet-4" => #{input => 3000000, output => 15000000,
-                            cache_creation => 3750000, cache_read => 300000}
+    ~"claude-sonnet-5-5" => #{input => 2000000, output => 10000000,
+                              cache_creation => 2500000, cache_read => 100000}
   }}
 ]}
 ```
