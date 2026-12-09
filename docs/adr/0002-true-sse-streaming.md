@@ -26,7 +26,7 @@ pattern is the reference here.
 Stream from a **registered Nova return-handler that holds the connection and
 never returns** on the success path.
 
-- `sekisho_gateway:register/0` calls
+- <code>sekisho_gateway:register/0</code> (removed by ADR 0012) calls
   `nova_handlers:register_handler(stream, fun sekisho_gateway:handle_stream/3)`
   at app start. It is registered as a bare `fun/3` (Nova's `{Mod, Fun}` form
   wraps to arity 4 and mismatches the 3-arg handler call).

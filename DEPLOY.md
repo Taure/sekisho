@@ -29,6 +29,10 @@ Non-2xx upstream bodies pass through to the client by default. To mask them with
 a generic body (status preserved), set `{sekisho, [{mask_upstream_errors, true}]}`
 in the release config.
 
+Request bodies on the gateway lanes are capped at 32 MiB; a larger body gets a
+413 before it is buffered. Change the cap with
+`{sekisho, [{max_body_bytes, Bytes}]}`.
+
 To record per-request cost, set a per-model price table (micros per one million
 tokens) in the release config; unpriced models record at cost 0 and are logged
 (see [ADR 0008](docs/adr/0008-cost-in-currency.md)):

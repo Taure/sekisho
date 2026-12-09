@@ -19,7 +19,7 @@ a merged ADR - supersede it.
 | ADR | Title |
 | --- | --- |
 | [0001](0001-gateway-security-model.md) | Gateway and security model |
-| [0002](0002-true-sse-streaming.md) | True SSE streaming via a Nova return-handler |
+| [0002](0002-true-sse-streaming.md) | True SSE streaming via a Nova return-handler (superseded by 0012) |
 | [0003](0003-openai-embeddings-lane.md) | OpenAI embeddings lane |
 | [0004](0004-upstream-error-body-passthrough.md) | Pass through upstream error bodies, with an opt-in mask |
 | [0005](0005-prompt-cache-token-accounting.md) | Prompt-cache token accounting |

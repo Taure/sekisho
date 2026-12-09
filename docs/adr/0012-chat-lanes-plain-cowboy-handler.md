@@ -25,7 +25,8 @@ a normal return replies again, and an exit is caught and replied to.
 ## Decision
 
 `POST /anthropic/v1/messages` and `POST /openai/v1/chat/completions` are served
-by `sekisho_stream_handler`, a plain Cowboy handler (`init/2`).
+by `sekisho_stream_handler`, a Cowboy middleware. Any other method on those two
+paths gets a 405 with `allow: POST`.
 
 - The Nova version sekisho runs on cannot route a plain Cowboy handler over
   HTTP, so the handler is placed first in the listener's `middleware_handlers`
@@ -37,14 +38,36 @@ by `sekisho_stream_handler`, a plain Cowboy handler (`init/2`).
   finished `Req`; errors before the first chunk are answered with
   `cowboy_req:reply/4`. Nothing raises once `stream_reply` has been sent:
   accounting at the end of a stream is caught and logged.
-- A crash before the response starts is caught in `init/2`, logged with its
-  class and reason but no stack (whose arguments hold the request), and
-  answered with a 500.
+- A crash is caught in the handler and logged with its class and a reason tag
+  (the reason itself if it is an atom, the leading atom of a tagged tuple, else
+  `other`), never the raw reason or stack: either can carry the request, its
+  key, or request bytes. A crash before the response starts is answered with a
+  500; once `stream_reply` has gone out (a per-request `streamed` flag), nothing
+  more is sent.
+- The key is authenticated before the body is read, so an unauthenticated
+  request gets a 401 without being buffered. The body is then read in chunks of
+  at most 1 MiB, refused with a 413 above `max_body_bytes` (default 32 MiB, also
+  checked against `content-length` up front), 408 when the client stalls. The
+  embeddings lane goes through the same `forward/3`. A `model` that is not a
+  string or is longer than the ledger column (255 bytes) is refused with a 400.
+- If the client disconnects mid-stream, Cowboy shuts the request process down.
+  The process traps exits while it streams: on the exit it cancels the upstream
+  request, accounts the partial usage, and exits with the same reason. Counters
+  the stream already reported are charged as-is. An unreported output count is
+  charged as the request's `max_tokens` (or `max_completion_tokens`), else as
+  the relayed bytes divided by four; an unreported input count as the request
+  body's bytes divided by four. Both fallbacks overestimate on purpose, so
+  disconnecting is never cheaper than finishing.
+- Accounting adds the tokens to the rate-limit window first (ETS, cannot fail
+  on the database), then records the ledger row. A ledger failure is logged
+  and written to the audit log as `accounting_failed` with the token counts, so
+  usage that missed the ledger is still visible.
 - The return-handler, its registration and the two Nova routes are removed.
   Embeddings stay a Nova controller; they never stream.
 
 Once sekisho runs on a Nova that routes `protocol => cowboy`, the two routes can
-move into `sekisho_router` and the middleware entry can go.
+move into `sekisho_router` (with an `init/2` added back) and the middleware
+entry can go.
 
 ## Consequences
 
@@ -61,3 +84,8 @@ move into `sekisho_router` and the middleware entry can go.
   later will not see them.
 - `sys.config` repeats Nova's default middleware list after the handler. A Nova
   that changes its defaults needs the list updated; a test pins it.
+- A process killed while blocked in `cowboy_req:stream_body/3` (a client that
+  stops reading, then closes) gets no exit message before Cowboy's
+  `shutdown_timeout` kills it, so that stream is not accounted.
+- httpc holds back a response chunk that arrives in the same packet as the
+  upstream's headers until the next packet arrives.
