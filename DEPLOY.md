@@ -131,7 +131,8 @@ curl -sX POST "$BASE/admin/upstreams" -H "authorization: Bearer $ADMIN" \
   -d '{"name":"embeddings","format":"openai","base_url":"https://api.openai.com/v1","auth_mode":"api_key","credential":"sk-..."}'
 
 # Mint a virtual key for a team/consumer (the token is returned once).
-# Optional: "expires_at" (ISO-8601 UTC) hard expiry; "rpm_limit"/"tpm_limit"
+# Optional: "require_run_id" (true refuses requests without x-sekisho-run-id, ADR 0014);
+# "expires_at" (ISO-8601 UTC) hard expiry; "rpm_limit"/"tpm_limit"
 # per-minute request/token caps (omit for unlimited).
 curl -sX POST "$BASE/admin/keys" -H "authorization: Bearer $ADMIN" \
   -d '{"team":"my-app","upstream_id":"<upstream-id>","budget_tokens":2000000,"expires_at":"2026-12-31T23:59:59Z","rpm_limit":60,"tpm_limit":200000}'
@@ -149,7 +150,9 @@ colons and hyphens, with no percent-encoding. Anything else is refused with a
 
 Consumers then call `POST /anthropic/v1/messages`, `POST /openai/v1/chat/completions`,
 or `POST /openai/v1/embeddings` with the virtual key as `authorization: Bearer ...`
-or `x-api-key: ...`.
+or `x-api-key: ...`. To attribute calls to a run, add `x-sekisho-run-id: <run>`
+(1-128 of `A-Z a-z 0-9 . _ : -`); it is stored on the ledger row and the audit
+entry, and `GET /admin/usage?run_id=<run>` lists a run's calls (ADR 0014).
 
 Every request needs a `model` string, or it gets `400 {"error":"invalid model"}`
 before anything is sent upstream:

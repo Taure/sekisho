@@ -52,7 +52,7 @@ Read-only reporting (compliance evidence, no secrets ever returned):
 | Endpoint | Returns |
 | --- | --- |
 | `GET /admin/keys` | virtual-key metadata (no `token_hash`/`token_salt`) |
-| `GET /admin/usage` | usage ledger; filter by `team`, `virtual_key_id`, `upstream_id`, `model` |
+| `GET /admin/usage` | usage ledger; filter by `team`, `virtual_key_id`, `upstream_id`, `model`, `run_id` |
 | `GET /admin/audit` | audit log; filter by `event`, `team`, `virtual_key_id` |
 | `GET /admin/audit/verify` | verify the tamper-evident audit hash chain |
 
