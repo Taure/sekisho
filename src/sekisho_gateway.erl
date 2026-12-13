@@ -16,7 +16,7 @@ See ADR 0012.
 
 -export([forward/3, stream/4]).
 %% Pure helpers, exported for unit tests.
--export([key_from_headers/1, target_url/6, rewrite_body/4, usage/3, usage_only/1]).
+-export([key_from_headers/1, run_id/2, target_url/6, rewrite_body/4, usage/3, usage_only/1]).
 -export([sse_new/0, sse_scan/3, sse_usage/4, reason_tag/1, streamed/0]).
 -export([valid_model/3]).
 -export([upstream_error_body/2, retryable/1]).
@@ -48,17 +48,24 @@ forward(Lane, Op, Req) ->
         {error, _} ->
             {status, 401, json_headers(), json(#{error => ~"invalid api key"})};
         {ok, Key} ->
-            case over_budget(Key) of
-                true ->
-                    _ = sekisho_audit:write(#{
-                        event => ~"budget_exceeded",
-                        virtual_key_id => maps:get(id, Key),
-                        team => maps:get(team, Key)
-                    }),
-                    {status, 429, json_headers(), json(#{error => ~"token budget exceeded"})};
-                false ->
-                    check_rate_limit(Lane, Op, Key, Req)
+            case run_id(cowboy_req:headers(Req), Key) of
+                {ok, RunId} -> admit(Lane, Op, Key#{run_id => RunId}, Req);
+                {error, Message} -> bad_request(Message)
             end
+    end.
+
+admit(Lane, Op, Key, Req) ->
+    case over_budget(Key) of
+        true ->
+            _ = sekisho_audit:write(#{
+                event => ~"budget_exceeded",
+                virtual_key_id => maps:get(id, Key),
+                team => maps:get(team, Key),
+                detail => sekisho_ledger:with_run_id(Key, #{})
+            }),
+            {status, 429, json_headers(), json(#{error => ~"token budget exceeded"})};
+        false ->
+            check_rate_limit(Lane, Op, Key, Req)
     end.
 
 check_rate_limit(Lane, Op, Key, Req) ->
@@ -74,7 +81,8 @@ check_rate_limit(Lane, Op, Key, Req) ->
             _ = sekisho_audit:write(#{
                 event => ~"rate_limited",
                 virtual_key_id => KeyId,
-                team => maps:get(team, Key)
+                team => maps:get(team, Key),
+                detail => sekisho_ledger:with_run_id(Key, #{})
             }),
             {status, 429, json_headers(), json(#{error => ~"rate limit exceeded"})}
     end.
@@ -315,7 +323,9 @@ estimated(#{id := KeyId} = Key, Model, #{input := In, output := Out} = Estimate)
                 virtual_key_id => KeyId,
                 team => maps:get(team, Key),
                 model => Model,
-                detail => #{input_tokens => In, output_tokens => Out}
+                detail => sekisho_ledger:with_run_id(Key, #{
+                    input_tokens => In, output_tokens => Out
+                })
             })
         catch
             _:_ -> ok
@@ -539,12 +549,12 @@ accounting_failed(#{id := KeyId} = Key, Model, Usage, Class, Reason) ->
                 virtual_key_id => KeyId,
                 team => maps:get(team, Key),
                 model => Model,
-                detail => #{
+                detail => sekisho_ledger:with_run_id(Key, #{
                     input_tokens => In,
                     output_tokens => Out,
                     cache_creation_tokens => Cc,
                     cache_read_tokens => Cr
-                }
+                })
             })
         catch
             _:_ -> ok
@@ -591,6 +601,22 @@ key_from_headers(Headers) ->
         #{~"x-api-key" := Token} when is_binary(Token) -> {ok, Token};
         _ -> error
     end.
+
+-doc """
+The run a request belongs to, from the `x-sekisho-run-id` header: 1 to 128
+characters of `A-Z a-z 0-9 . _ : -`. Absent is allowed unless the key has
+`require_run_id`. See ADR 0014.
+""".
+-spec run_id(map(), map()) -> {ok, binary() | undefined} | {error, binary()}.
+run_id(#{~"x-sekisho-run-id" := Id}, _Key) ->
+    case re:run(Id, ~"\\A[A-Za-z0-9._:-]{1,128}\\z", [{capture, none}]) of
+        match -> {ok, Id};
+        nomatch -> {error, ~"invalid run id"}
+    end;
+run_id(_Headers, #{require_run_id := true}) ->
+    {error, ~"run id required"};
+run_id(_Headers, _Key) ->
+    {ok, undefined}.
 
 over_budget(#{budget_tokens := Budget, spent_tokens := Spent}) when is_integer(Budget) ->
     Spent >= Budget;
