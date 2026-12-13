@@ -8,4 +8,14 @@ set -e
 export PORT
 export RELX_REPLACE_OS_VARS=true
 
+# The distribution cookie lets whoever holds it run code on the node. Without
+# RELEASE_COOKIE the node gets a random one, so `bin/sekisho eval` needs
+# RELEASE_COOKIE set in the container's environment.
+if [ -z "${RELEASE_COOKIE:-}" ]; then
+    RELEASE_COOKIE=$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')
+fi
+export RELEASE_COOKIE
+# epmd, started by the node, listens on loopback only.
+export ERL_EPMD_ADDRESS=127.0.0.1
+
 exec /app/bin/sekisho foreground

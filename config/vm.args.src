@@ -1,8 +1,13 @@
 ## Name of the node
--sname sekisho
+-sname sekisho@localhost
 
-## Cookie for distributed erlang
--setcookie sekisho_cookie
+## Cookie for distributed erlang, from RELEASE_COOKIE (entrypoint.sh makes a
+## random one when it is unset)
+-setcookie ${RELEASE_COOKIE}
+
+## Distribution listens on loopback only: `bin/sekisho eval` from inside the
+## container still works, nothing outside it can connect
+-kernel inet_dist_use_interface {127,0,0,1}
 
 ## Enable kernel poll and SMP
 +K true
