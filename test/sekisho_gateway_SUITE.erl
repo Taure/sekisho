@@ -49,6 +49,7 @@
     undecodable_response_estimated/1,
     invalid_n_rejected/1,
     stream_not_boolean_rejected/1,
+    upstream_call_goes_through_proxy/1,
     vertex_model_in_path/1,
     steering_models_refused/1,
     body_model_names_accepted/1
@@ -110,6 +111,7 @@ all() ->
         undecodable_response_estimated,
         invalid_n_rejected,
         stream_not_boolean_rejected,
+        upstream_call_goes_through_proxy,
         vertex_model_in_path,
         steering_models_refused,
         body_model_names_accepted
@@ -1301,6 +1303,58 @@ recv_until(Sock, End, Acc) ->
             recv_until(Sock, End, <<Acc/binary, Data/binary>>);
         _ ->
             Acc
+    end.
+
+%% HTTPS_PROXY routes the upstream call through the proxy as a CONNECT to the
+%% upstream's host (ADR 0016). The fake proxy refuses the tunnel, so the client
+%% gets a 5xx, but the CONNECT line shows where the call went.
+upstream_call_goes_through_proxy(_Config) ->
+    Self = self(),
+    {ok, Listen} = gen_tcp:listen(0, [
+        binary, {active, false}, {reuseaddr, true}, {ip, {127, 0, 0, 1}}
+    ]),
+    {ok, Port} = inet:port(Listen),
+    Proxy = spawn_link(fun() -> fake_proxy(Listen, Self) end),
+    ok = gen_tcp:controlling_process(Listen, Proxy),
+    os:putenv("HTTPS_PROXY", "http://127.0.0.1:" ++ integer_to_list(Port)),
+    try
+        ok = sekisho_http:configure_proxy(),
+        {ok, UpId} = sekisho_upstreams:create(#{
+            name => ~"via-proxy",
+            format => ~"openai",
+            base_url => ~"https://upstream.example/v1",
+            auth_mode => ~"api_key",
+            credential => ~"sk-proxy"
+        }),
+        {ok, #{token := Token}} = sekisho_keys:issue(~"team-proxy", UpId, infinity),
+        {Code, _} = post("/openai/v1/chat/completions", Token, #{
+            ~"model" => ~"m", ~"messages" => []
+        }),
+        ?assert(Code >= 500),
+        receive
+            {connect, Line} -> ?assertEqual(~"CONNECT upstream.example:443 HTTP/1.1", Line)
+        after 5000 -> ct:fail(no_connect_seen)
+        end
+    after
+        os:unsetenv("HTTPS_PROXY"),
+        %% httpc cannot unset a proxy; a fresh default profile has none.
+        ok = inets:stop(httpc, default),
+        {ok, _} = inets:start(httpc, [{profile, default}]),
+        unlink(Proxy),
+        exit(Proxy, kill)
+    end.
+
+fake_proxy(Listen, Parent) ->
+    case gen_tcp:accept(Listen, 10000) of
+        {ok, Sock} ->
+            {ok, Data} = gen_tcp:recv(Sock, 0, 5000),
+            [Line | _] = binary:split(Data, ~"\r\n"),
+            Parent ! {connect, Line},
+            ok = gen_tcp:send(Sock, ~"HTTP/1.1 403 Forbidden\r\ncontent-length: 0\r\n\r\n"),
+            gen_tcp:close(Sock),
+            fake_proxy(Listen, Parent);
+        {error, _} ->
+            ok
     end.
 
 %% --- helpers ---
