@@ -245,6 +245,23 @@ stream_usage_unfinished_estimated_test() ->
         sekisho_gateway:sse_usage(~"anthropic", #{~"max_tokens" => 100}, 3, Sse)
     ).
 
+%% A stream that sent its terminal event is complete, even if the client closed
+%% before the provider's body ended; one that reported usage on the way but
+%% never finished is not.
+stream_usage_terminal_event_test() ->
+    Anthropic =
+        ~"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":11,\"output_tokens\":1}}}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":7}}\n\nevent: message_stop\r\ndata: {\"type\":\"message_stop\"}\n\n",
+    ?assertMatch(#{output := 7, estimated := false}, unended(~"anthropic", Anthropic)),
+    Usage = ~"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":9,\"completion_tokens\":4}}\n\n",
+    ?assertMatch(#{output := 4, estimated := true}, unended(~"openai", Usage)),
+    ?assertMatch(
+        #{output := 4, estimated := false}, unended(~"openai", <<Usage/binary, "data: [DONE]\n\n">>)
+    ).
+
+unended(Format, Bin) ->
+    Sse = sekisho_gateway:sse_scan(Format, Bin, sekisho_gateway:sse_new()),
+    sekisho_gateway:sse_usage(Format, #{~"max_tokens" => 100}, 3, Sse).
+
 unsent_test() ->
     [
         ?assert(sekisho_gateway:unsent(R))

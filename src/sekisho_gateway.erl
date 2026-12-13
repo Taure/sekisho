@@ -657,7 +657,7 @@ stream(Code, Headers, Spec, Req0) ->
             await_first(ReqId, Code, Headers, Req0, Spec#{estimate => Estimate, guard => Guard});
         {error, Reason} ->
             ?LOG_ERROR(#{event => upstream_stream_failed, reason => reason_tag(Reason)}),
-            sekisho_spend:release(Key),
+            failed(Key, Model, estimate(chat, Body, Encoded), Reason),
             error_reply(Req0, 502, ~"upstream error")
     end.
 
@@ -1007,7 +1007,8 @@ usage_only(Bin) ->
     carry := binary() | skip,
     seen := #{
         input => {non_neg_integer(), non_neg_integer(), non_neg_integer()},
-        output => non_neg_integer()
+        output => non_neg_integer(),
+        finished => true
     },
     bytes := non_neg_integer(),
     finished => true
@@ -1048,6 +1049,15 @@ append(Carry, Data) when byte_size(Carry) + byte_size(Data) > ?MAX_LINE ->
 append(Carry, Data) ->
     <<Carry/binary, Data/binary>>.
 
+%% The provider's terminal event: the stream is complete even if the client
+%% closes before the body ends. Model output is JSON-escaped, so it cannot forge
+%% one of these lines.
+line(~"openai", <<"data: [DONE]", _/binary>>, Seen) ->
+    Seen#{finished => true};
+line(~"openai", <<"data:[DONE]", _/binary>>, Seen) ->
+    Seen#{finished => true};
+line(~"anthropic", <<"event: message_stop", _/binary>>, Seen) ->
+    Seen#{finished => true};
 line(Format, <<"data:", Data/binary>>, Seen) ->
     case binary:match(Data, ~"\"usage\"") of
         nomatch ->
@@ -1101,8 +1111,8 @@ sse_usage(Format, Body, InputEstimate, #{carry := Carry, seen := Seen0, bytes :=
         cache_read => Cr,
         %% Counters from a stream that did not finish may be partial.
         estimated =>
-            not (is_map_key(finished, Sse) andalso is_map_key(input, Seen) andalso
-                is_map_key(output, Seen))
+            not ((is_map_key(finished, Seen) orelse is_map_key(finished, Sse)) andalso
+                is_map_key(input, Seen) andalso is_map_key(output, Seen))
     }.
 
 max_output(Body, Bytes) ->

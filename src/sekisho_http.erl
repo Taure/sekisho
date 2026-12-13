@@ -99,6 +99,7 @@ request({Url, _, _, _} = Request, HttpOpts, Opts) ->
                 %% Only a manager that was not running proves nothing was sent:
                 %% one killed mid-call may leave the request's handler running.
                 exit:{noproc, _} -> {error, http_client_unavailable};
+                exit:no_http_profile -> {error, http_client_unavailable};
                 exit:_ -> {error, http_client_failed}
             end;
         false ->

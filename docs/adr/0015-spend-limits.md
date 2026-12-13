@@ -56,8 +56,9 @@ the request is forwarded and before the provider credential is resolved:
   pass a limit: always the key's lock, taken after the whole gateway's lock when
   the global limit is set. A request that waits more than 2 s gets `503`.
 - **Unknown outcomes are charged the hold.** When the provider's usage is not
-  known (a stream that did not finish, even if it reported counters along the
-  way; a timeout; a body that cannot be read), the request is charged at least
+  known (a stream that ended before its terminal event, `data: [DONE]` or
+  `message_stop`, even if it reported counters along the way; a timeout; a body
+  that cannot be read), the request is charged at least
   what it held, the bound on what the
   provider can bill, not an estimate from its size. If its reservation expired
   first, and was charged then, only any difference is charged.
@@ -97,7 +98,7 @@ the request is forwarded and before the provider credential is resolved:
   a proxy that refused the `CONNECT`, an upstream the proxy cannot carry safely,
   an HTTP client that was not running; ADR 0016) is released. An HTTP client
   that exits during the call may already have sent the request, so it is
-  charged and not retried. A non-streaming request is retried only when it never
+  charged, streaming or not, and not retried. A non-streaming request is retried only when it never
   connected or the provider answered `429`, `500`, `503` or `529`. A timeout or a connection cut mid-response may have reached the
   provider, which bills what it generated, so it is not retried and is charged.
   Of the error statuses, only a `4xx` and `500`, `501`, `503`, `505`, `529` mean

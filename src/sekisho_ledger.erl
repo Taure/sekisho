@@ -141,14 +141,17 @@ raised: the charge stands either way.
 -spec audit(map()) -> ok.
 audit(#{event := Event, virtual_key_id := KeyId} = Entry) ->
     try sekisho_audit:write(Entry) of
+        {error, _} -> audit_failed(Event, KeyId, error);
         _ -> ok
     catch
-        Class:_ ->
-            ?LOG_ERROR(#{
-                event => audit_write_failed,
-                audit_event => Event,
-                virtual_key_id => KeyId,
-                class => Class
-            }),
-            ok
+        Class:_ -> audit_failed(Event, KeyId, Class)
     end.
+
+audit_failed(Event, KeyId, Class) ->
+    ?LOG_ERROR(#{
+        event => audit_write_failed,
+        audit_event => Event,
+        virtual_key_id => KeyId,
+        class => Class
+    }),
+    ok.
