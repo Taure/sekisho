@@ -1,5 +1,6 @@
 %% -*- mode: erlang;erlang-indent-level: 4;indent-tabs-mode: nil -*-
 {application, sekisho, [
+    {pkg_name, sekisho_erl},
     {description,
         "LLM gateway for the BEAM - virtual keys, cost ledger, budgets, and audit in front of Anthropic, Gemini, and Vertex"},
     {vsn, git},
