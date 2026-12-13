@@ -1,10 +1,10 @@
 name: Image
 
-# Builds the container image for each release tag: native amd64 and arm64
-# builds, a Trivy gate on high and critical findings before anything is
-# tagged, then a keyless cosign signature and a signed SPDX SBOM on the
-# multi-arch digest. Tags made by the Release workflow's token start no
-# workflows, so this follows that workflow's runs instead.
+# Builds the container image for each release tag on main: native amd64 and
+# arm64 builds pushed by digest, a Trivy gate on the image and its SBOM before
+# anything is tagged, then a keyless cosign signature over exactly the scanned
+# digests and a signed SPDX SBOM per architecture. Tags made by the Release
+# workflow's token start no workflows, so this follows that workflow's runs.
 
 on:
   workflow_run:
@@ -13,13 +13,10 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Release tag to build, such as v0.2.4
+        description: Release tag to build, such as v0.2.7
         required: true
 
 permissions: {}
-
-concurrency:
-  group: image-${{ github.event.workflow_run.head_sha || inputs.tag }}
 
 env:
   IMAGE: ghcr.io/taure/sekisho
@@ -29,7 +26,12 @@ env:
 
 jobs:
   tag:
-    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.head_branch == 'main' &&
+       github.event.workflow_run.head_repository.full_name == github.repository)
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -38,9 +40,11 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: main
           fetch-depth: 0
           persist-credentials: false
       - id: find
+        shell: bash
         env:
           INPUT_TAG: ${{ inputs.tag }}
           HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
@@ -50,11 +54,23 @@ jobs:
           else
             tag=$(git tag --points-at "$HEAD_SHA" --list 'v*' | sort -V | tail -1)
           fi
-          if ! printf '%s' "$tag" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
-            echo "No release tag to build ('$tag')."
-            tag=""
-          elif ! git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
+          if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "No release tag to build."
+            echo "tag=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if ! git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
             echo "Tag $tag does not exist." >&2
+            exit 1
+          fi
+          # Only a tag on main is built: the signature vouches for merged code.
+          if ! git merge-base --is-ancestor "refs/tags/$tag^{commit}" HEAD; then
+            echo "Tag $tag is not on main." >&2
+            exit 1
+          fi
+          # Never publish a release that sets a fixed distribution cookie.
+          if ! git show "refs/tags/$tag:config/vm.args.src" | grep -Eq '^-setcookie \$\{RELEASE_COOKIE\}$'; then
+            echo "Tag $tag: vm.args.src must take the cookie from RELEASE_COOKIE." >&2
             exit 1
           fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
@@ -65,9 +81,9 @@ jobs:
     strategy:
       matrix:
         include:
-          - platform: linux/amd64
+          - arch: amd64
             runner: ubuntu-24.04
-          - platform: linux/arm64
+          - arch: arm64
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
     permissions:
@@ -88,7 +104,7 @@ jobs:
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
-          platforms: ${{ matrix.platform }}
+          platforms: linux/${{ matrix.arch }}
           # Build attestations name the workflow's actor; the signed SBOM
           # below is published instead.
           provenance: false
@@ -97,19 +113,65 @@ jobs:
       - name: Record digest
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
-        run: |
-          mkdir -p digests
-          touch "digests/${DIGEST#sha256:}"
+          ARCH: ${{ matrix.arch }}
+        run: echo "$DIGEST" > "digest-$ARCH"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: digest-${{ matrix.runner }}
-          path: digests/*
+          name: digest-${{ matrix.arch }}
+          path: digest-${{ matrix.arch }}
+          if-no-files-found: error
+          retention-days: 1
+
+  # Third-party scanners run here, with no right to push or sign.
+  scan:
+    needs: [tag, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: digest-*
+          merge-multiple: true
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Install Trivy and Syft
+        run: |
+          read -r v sum <<<"$TRIVY"
+          curl -fsSLo trivy.tgz "https://github.com/aquasecurity/trivy/releases/download/v$v/trivy_${v}_Linux-64bit.tar.gz"
+          echo "$sum  trivy.tgz" | sha256sum -c -
+          read -r v sum <<<"$SYFT"
+          curl -fsSLo syft.tgz "https://github.com/anchore/syft/releases/download/v$v/syft_${v}_linux_amd64.tar.gz"
+          echo "$sum  syft.tgz" | sha256sum -c -
+          mkdir -p bin
+          tar -xzf trivy.tgz -C bin trivy
+          tar -xzf syft.tgz -C bin syft
+          echo "$PWD/bin" >> "$GITHUB_PATH"
+      - name: SBOM and Trivy gate per architecture (high and critical fail)
+        run: |
+          for f in digest-*; do
+            arch=${f#digest-}
+            ref="$IMAGE@$(cat "$f")"
+            trivy image --exit-code 1 --severity HIGH,CRITICAL --ignore-unfixed "$ref"
+            syft scan "registry:$ref" -o "spdx-json=sbom-$arch.spdx.json"
+            # The release's own Erlang applications, which an image scan misses.
+            trivy sbom --exit-code 1 --severity HIGH,CRITICAL --ignore-unfixed "sbom-$arch.spdx.json"
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sboms
+          path: sbom-*.spdx.json
           if-no-files-found: error
           retention-days: 1
 
   publish:
-    needs: [tag, build]
+    needs: [tag, scan]
     runs-on: ubuntu-24.04
+    concurrency: image-publish-${{ needs.tag.outputs.tag }}
     permissions:
       contents: read
       packages: write
@@ -119,55 +181,52 @@ jobs:
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          path: digests
           pattern: digest-*
           merge-multiple: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sboms
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Install Trivy, Syft and cosign
+      - name: Install cosign
         run: |
-          read -r v sum <<<"$TRIVY"
-          curl -fsSLo trivy.tgz "https://github.com/aquasecurity/trivy/releases/download/v$v/trivy_${v}_Linux-64bit.tar.gz"
-          echo "$sum  trivy.tgz" | sha256sum -c -
-          read -r v sum <<<"$SYFT"
-          curl -fsSLo syft.tgz "https://github.com/anchore/syft/releases/download/v$v/syft_${v}_linux_amd64.tar.gz"
-          echo "$sum  syft.tgz" | sha256sum -c -
           read -r v sum <<<"$COSIGN"
           curl -fsSLo cosign "https://github.com/sigstore/cosign/releases/download/v$v/cosign-linux-amd64"
           echo "$sum  cosign" | sha256sum -c -
           mkdir -p bin
-          tar -xzf trivy.tgz -C bin trivy
-          tar -xzf syft.tgz -C bin syft
           install -m 755 cosign bin/cosign
           echo "$PWD/bin" >> "$GITHUB_PATH"
-      - name: Trivy gate on each architecture (high and critical fail)
-        env:
-          TRIVY_USERNAME: ${{ github.actor }}
-          TRIVY_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          for d in digests/*; do
-            trivy image --exit-code 1 --severity HIGH,CRITICAL --ignore-unfixed \
-              "$IMAGE@sha256:$(basename "$d")"
-          done
-      - name: Tag the multi-arch image
+      - name: Tag the multi-arch index
         id: index
         run: |
-          refs=$(for d in digests/*; do printf '%s@sha256:%s ' "$IMAGE" "$(basename "$d")"; done)
+          sort digest-* > want
+          if docker buildx imagetools inspect "$IMAGE:$TAG" >/dev/null 2>&1; then
+            echo "$IMAGE:$TAG already exists; a tag is never moved." >&2
+            exit 1
+          fi
+          refs=$(sed "s|^|$IMAGE@|" want | tr '\n' ' ')
           # shellcheck disable=SC2086
           docker buildx imagetools create -t "$IMAGE:$TAG" $refs
-          digest=$(docker buildx imagetools inspect "$IMAGE:$TAG" --format '{{json .Manifest}}' | jq -r .digest)
-          echo "digest=$digest" >> "$GITHUB_OUTPUT"
-      - name: Sign and attach the SBOM
+          docker buildx imagetools inspect "$IMAGE:$TAG" --raw > index.json
+          jq -r '.manifests[].digest' index.json | sort > got
+          if ! cmp -s got want; then
+            echo "The index does not hold exactly the scanned digests." >&2
+            exit 1
+          fi
+          echo "digest=sha256:$(sha256sum index.json | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - name: Sign the index and attach each SBOM
         env:
-          REF: ${{ env.IMAGE }}@${{ steps.index.outputs.digest }}
+          DIGEST: ${{ steps.index.outputs.digest }}
         run: |
-          cosign sign --yes "$REF"
-          syft scan "registry:$REF" -o spdx-json=sbom.spdx.json
-          cosign attest --yes --type spdxjson --predicate sbom.spdx.json "$REF"
+          cosign sign --yes --recursive "$IMAGE@$DIGEST"
+          for f in digest-*; do
+            arch=${f#digest-}
+            cosign attest --yes --type spdxjson --predicate "sbom-$arch.spdx.json" "$IMAGE@$(cat "$f")"
+          done
       - name: Summary
         env:
           DIGEST: ${{ steps.index.outputs.digest }}

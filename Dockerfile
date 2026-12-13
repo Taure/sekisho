@@ -20,8 +20,9 @@ COPY --from=build /src/_build/prod/rel/sekisho ./
 COPY entrypoint.sh /app/entrypoint.sh
 RUN chmod +x /app/entrypoint.sh
 # The start script writes the configs it renders here, so the image runs with
-# a read-only root filesystem.
-ENV RELX_OUT_FILE_PATH=/tmp ERL_CRASH_DUMP=/tmp/erl_crash.dump
+# a read-only root filesystem and a writable /tmp. entrypoint.sh creates it
+# mode 700: the rendered vm.args holds the distribution cookie.
+ENV RELX_OUT_FILE_PATH=/tmp/sekisho ERL_CRASH_DUMP=/tmp/sekisho/erl_crash.dump
 USER 10001
 EXPOSE 8080
 ENTRYPOINT ["/app/entrypoint.sh"]
