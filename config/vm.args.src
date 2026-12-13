@@ -6,7 +6,8 @@
 -setcookie ${RELEASE_COOKIE}
 
 ## Distribution listens on loopback only: `bin/sekisho eval` from inside the
-## container still works, nothing outside it can connect
+## container still works, and nothing outside the pod can connect. Every
+## container in the same pod shares that loopback.
 -kernel inet_dist_use_interface {127,0,0,1}
 
 ## Enable kernel poll and SMP
