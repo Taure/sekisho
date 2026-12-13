@@ -50,6 +50,7 @@
     invalid_n_rejected/1,
     stream_not_boolean_rejected/1,
     run_id_recorded/1,
+    run_id_recorded_streaming/1,
     run_id_required/1,
     invalid_run_id_rejected/1,
     vertex_model_in_path/1,
@@ -114,6 +115,7 @@ all() ->
         invalid_n_rejected,
         stream_not_boolean_rejected,
         run_id_recorded,
+        run_id_recorded_streaming,
         run_id_required,
         invalid_run_id_rejected,
         vertex_model_in_path,
@@ -473,6 +475,19 @@ run_id_recorded(Config) ->
     Details = [maps:get(~"detail", E) || E <- Audit],
     ?assertEqual(1, length([D || #{~"run_id" := ~"run-2026-12-13:a.1"} = D <- Details])),
     ?assertEqual(1, length([D || D <- Details, not is_map_key(~"run_id", D)])).
+
+run_id_recorded_streaming(Config) ->
+    UpId = stub_upstream(Config, ~"run-id-stream"),
+    {ok, #{id := KeyId, token := Token}} = sekisho_keys:issue(~"team-run-s", UpId, infinity),
+    {Code, _CT, Resp} = post_stream(
+        "/anthropic/v1/messages",
+        Token,
+        #{~"model" => ~"claude", ~"messages" => [], ~"stream" => true},
+        [{"x-sekisho-run-id", "stream-run"}]
+    ),
+    ?assertEqual(200, Code),
+    ?assertNotEqual(nomatch, binary:match(Resp, ~"message_stop")),
+    ?assertMatch([#{run_id := ~"stream-run", input_tokens := 11}], ledger_rows(KeyId)).
 
 run_id_required(Config) ->
     os:putenv("SEKISHO_ADMIN_TOKEN", "admin-secret"),
@@ -1378,9 +1393,12 @@ admin_get(Path, Token) ->
     {Code, Resp}.
 
 post_stream(Path, Token, BodyMap) ->
+    post_stream(Path, Token, BodyMap, []).
+
+post_stream(Path, Token, BodyMap, Extra) ->
     Url = "http://127.0.0.1:8080" ++ Path,
     Body = iolist_to_binary(json:encode(BodyMap)),
-    Headers = [{"x-api-key", binary_to_list(Token)}],
+    Headers = [{"x-api-key", binary_to_list(Token)} | Extra],
     {ok, {{_, Code, _}, RespHeaders, Resp}} =
         httpc:request(post, {Url, Headers, "application/json", Body}, [], [{body_format, binary}]),
     CT = list_to_binary(proplists:get_value("content-type", RespHeaders, "")),

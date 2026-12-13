@@ -387,5 +387,7 @@ run_id_test() ->
             {error, ~"invalid run id"},
             sekisho_gateway:run_id(#{~"x-sekisho-run-id" => Id}, #{require_run_id => true})
         )
-     || Id <- [~"", ~"a b", ~"a/b", ~"a\nb", ~"caf\x{e9}", ~"a,b", binary:copy(~"r", 129)]
+     || Id <- [
+            ~"", ~"a b", ~"a/b", ~"a\nb", ~"abc\n", ~"caf\x{e9}", ~"a,b", binary:copy(~"r", 129)
+        ]
     ].

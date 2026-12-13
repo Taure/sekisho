@@ -10,7 +10,7 @@ counters are 0 for providers that do not report them. The budget is charged the
 sum of all four - cached tokens are billed tokens.
 """.
 
--export([record/3]).
+-export([record/3, with_run_id/2]).
 
 -export_type([usage/0]).
 
@@ -89,8 +89,8 @@ insert_usage(
     ]),
     sekisho_repo:insert(CS).
 
-%% Only a present run id is written: the column stays NULL otherwise, and the
-%% audit detail has no `run_id` key at all.
+-doc "Add the key's run ID (ADR 0014) to `Map`, if the request named one.".
+-spec with_run_id(map(), map()) -> map().
 with_run_id(#{run_id := RunId}, Map) when is_binary(RunId) -> Map#{run_id => RunId};
 with_run_id(_Key, Map) -> Map.
 

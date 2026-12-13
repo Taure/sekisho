@@ -5,7 +5,7 @@
 
 -include_lib("kura/include/kura.hrl").
 
--export([table/0, fields/0]).
+-export([table/0, fields/0, indexes/0]).
 
 table() -> ~"sekisho_usage_ledger".
 
@@ -26,3 +26,7 @@ fields() ->
         #kura_field{name = run_id, type = string, nullable = true},
         #kura_field{name = inserted_at, type = utc_datetime, nullable = false}
     ].
+
+%% `GET /admin/usage?run_id=` and per-run reconstruction (ADR 0014).
+indexes() ->
+    [{[run_id], #{}}].

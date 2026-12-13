@@ -60,7 +60,8 @@ admit(Lane, Op, Key, Req) ->
             _ = sekisho_audit:write(#{
                 event => ~"budget_exceeded",
                 virtual_key_id => maps:get(id, Key),
-                team => maps:get(team, Key)
+                team => maps:get(team, Key),
+                detail => sekisho_ledger:with_run_id(Key, #{})
             }),
             {status, 429, json_headers(), json(#{error => ~"token budget exceeded"})};
         false ->
@@ -80,7 +81,8 @@ check_rate_limit(Lane, Op, Key, Req) ->
             _ = sekisho_audit:write(#{
                 event => ~"rate_limited",
                 virtual_key_id => KeyId,
-                team => maps:get(team, Key)
+                team => maps:get(team, Key),
+                detail => sekisho_ledger:with_run_id(Key, #{})
             }),
             {status, 429, json_headers(), json(#{error => ~"rate limit exceeded"})}
     end.
@@ -321,7 +323,9 @@ estimated(#{id := KeyId} = Key, Model, #{input := In, output := Out} = Estimate)
                 virtual_key_id => KeyId,
                 team => maps:get(team, Key),
                 model => Model,
-                detail => #{input_tokens => In, output_tokens => Out}
+                detail => sekisho_ledger:with_run_id(Key, #{
+                    input_tokens => In, output_tokens => Out
+                })
             })
         catch
             _:_ -> ok
@@ -545,12 +549,12 @@ accounting_failed(#{id := KeyId} = Key, Model, Usage, Class, Reason) ->
                 virtual_key_id => KeyId,
                 team => maps:get(team, Key),
                 model => Model,
-                detail => #{
+                detail => sekisho_ledger:with_run_id(Key, #{
                     input_tokens => In,
                     output_tokens => Out,
                     cache_creation_tokens => Cc,
                     cache_read_tokens => Cr
-                }
+                })
             })
         catch
             _:_ -> ok

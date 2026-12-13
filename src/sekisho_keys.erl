@@ -171,7 +171,9 @@ maybe_expiry(Base, _Opts) ->
 maybe_limits(Base0, Opts) ->
     Base1 = maybe_limit(Base0, rpm_limit, maps:get(rpm_limit, Opts, undefined)),
     Base2 = maybe_limit(Base1, tpm_limit, maps:get(tpm_limit, Opts, undefined)),
-    Base2#{require_run_id => maps:get(require_run_id, Opts, false) =:= true}.
+    case maps:get(require_run_id, Opts, false) of
+        Flag when is_boolean(Flag) -> Base2#{require_run_id => Flag}
+    end.
 
 maybe_limit(Base, _Field, undefined) -> Base;
 maybe_limit(Base, Field, N) when is_integer(N), N >= 0 -> Base#{Field => N}.

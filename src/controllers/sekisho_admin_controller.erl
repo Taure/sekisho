@@ -87,7 +87,8 @@ do_revoke(Id) ->
 limit_opts(Body) ->
     L0 = limit_opt(#{}, rpm_limit, maps:get(~"rpm_limit", Body, null)),
     L1 = limit_opt(L0, tpm_limit, maps:get(~"tpm_limit", Body, null)),
-    case maps:get(~"require_run_id", Body, false) of
+    case maps:get(~"require_run_id", Body, null) of
+        null -> L1;
         Flag when is_boolean(Flag) -> L1#{require_run_id => Flag};
         _ -> error(bad_require_run_id)
     end.

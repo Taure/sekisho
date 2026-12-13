@@ -27,7 +27,11 @@ every call to carry the run it belongs to.
 - A key issued with `require_run_id: true` refuses requests without the header
   (`400`, `run id required`). The default is `false`, so existing clients are
   unaffected.
-- `GET /admin/usage` filters by `run_id`.
+- `GET /admin/usage` filters by `run_id`, backed by an index on the column.
+- Every audit entry about a request carries the run ID when one was sent:
+  `request`, `accounting_failed`, `usage_estimated`, `budget_exceeded` and
+  `rate_limited`. A call whose ledger write failed is still attributable to its
+  run through `accounting_failed`.
 
 ## Consequences
 
