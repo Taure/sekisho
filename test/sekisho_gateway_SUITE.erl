@@ -1332,7 +1332,10 @@ upstream_call_goes_through_proxy(_Config) ->
         }),
         ?assert(Code >= 500),
         receive
-            {connect, Line} -> ?assertEqual(~"CONNECT upstream.example:443 HTTP/1.1", Line)
+            {connect, Data} ->
+                [Line | _] = binary:split(Data, ~"\r\n"),
+                ?assertEqual(~"CONNECT upstream.example:443 HTTP/1.1", Line),
+                ?assertEqual(nomatch, binary:match(Data, ~"sk-proxy"))
         after 5000 -> ct:fail(no_connect_seen)
         end
     after
@@ -1348,8 +1351,7 @@ fake_proxy(Listen, Parent) ->
     case gen_tcp:accept(Listen, 10000) of
         {ok, Sock} ->
             {ok, Data} = gen_tcp:recv(Sock, 0, 5000),
-            [Line | _] = binary:split(Data, ~"\r\n"),
-            Parent ! {connect, Line},
+            Parent ! {connect, Data},
             ok = gen_tcp:send(Sock, ~"HTTP/1.1 403 Forbidden\r\ncontent-length: 0\r\n\r\n"),
             gen_tcp:close(Sock),
             fake_proxy(Listen, Parent);

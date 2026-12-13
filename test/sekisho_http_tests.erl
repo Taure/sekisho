@@ -3,7 +3,7 @@
 -include_lib("eunit/include/eunit.hrl").
 
 opts(Env) ->
-    sekisho_http:proxy_options(fun(Name) -> maps:get(Name, Env, false) end).
+    sekisho_http:proxy_options(Env).
 
 no_proxy_set_test() ->
     ?assertEqual({ok, []}, opts(#{})),
@@ -25,7 +25,7 @@ no_proxy_test() ->
         "HTTPS_PROXY" => "http://p:3128",
         "NO_PROXY" => "localhost, .svc.cluster.local,,10.43.0.1 "
     },
-    NoProxy = ["localhost", "*.svc.cluster.local", "10.43.0.1"],
+    NoProxy = ["localhost", "*..svc.cluster.local", "10.43.0.1"],
     ?assertEqual({ok, [{https_proxy, {{"p", 3128}, NoProxy}}]}, opts(Env)).
 
 bad_https_proxy_test() ->
@@ -43,6 +43,30 @@ bad_https_proxy_test() ->
             "http://p",
             "http://p:0",
             "http://p:70000",
+            "http://[::1]",
             "not a url"
         ]
     ].
+
+uppercase_scheme_test() ->
+    ?assertEqual(
+        {ok, [{https_proxy, {{"p", 3128}, []}}]}, opts(#{"HTTPS_PROXY" => "HTTP://p:3128"})
+    ).
+
+lowercase_fallback_test() ->
+    ?assertEqual(
+        {ok, [{https_proxy, {{"p", 3128}, ["h"]}}]},
+        opts(#{"https_proxy" => "http://p:3128", "no_proxy" => "h"})
+    ),
+    ?assertEqual(
+        {ok, [{https_proxy, {{"u", 1}, []}}]},
+        opts(#{"HTTPS_PROXY" => "http://u:1", "https_proxy" => "http://l:2"})
+    ).
+
+configure_proxy_refuses_test() ->
+    os:putenv("HTTPS_PROXY", "http://user:secret@p:3128"),
+    try
+        ?assertEqual({error, {bad_proxy, ~"HTTPS_PROXY"}}, sekisho_http:configure_proxy())
+    after
+        os:unsetenv("HTTPS_PROXY")
+    end.

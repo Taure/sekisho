@@ -19,61 +19,83 @@ ssl_opts() ->
 
 -doc """
 Send outbound calls through an HTTP proxy when `HTTPS_PROXY` (or `https_proxy`)
-is set, for deployments whose only way out is a proxy. `NO_PROXY` lists hosts
-reached directly. Every outbound call is HTTPS, so `HTTP_PROXY` is not read.
-Called once at boot; a malformed value refuses to boot. See ADR 0016.
+is set, for deployments whose only way out is a proxy. `NO_PROXY` (or
+`no_proxy`) lists hosts reached directly. Every outbound call is HTTPS, so
+`HTTP_PROXY` is not read. Called once at boot; a malformed value refuses to
+boot. See ADR 0016.
 """.
 -spec configure_proxy() -> ok | {error, {bad_proxy, binary()}}.
 configure_proxy() ->
-    case proxy_options(fun env/1) of
+    Env =
+        #{
+            Name => Value
+         || Name <- ["HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy"],
+            Value <- [os:getenv(Name)],
+            Value =/= false
+        },
+    case proxy_options(Env) of
         {ok, []} -> ok;
-        {ok, Opts} -> httpc:set_options(Opts);
+        {ok, Opts} -> set_options(Opts);
         {error, _} = Err -> Err
     end.
 
+set_options(Opts) ->
+    case httpc:set_options(Opts) of
+        ok -> ok;
+        {error, _} -> {error, {bad_proxy, ~"HTTPS_PROXY"}}
+    end.
+
 -doc """
-`httpc` proxy options from the environment, read through `Get`. A proxy is
-`http://host:port`, optionally with a trailing `/`: no credentials, path, query
-or other scheme, since a credential in an environment variable ends up in crash
-reports. `NO_PROXY` entries starting with `.` match the domain's subdomains.
+`httpc` proxy options from environment variables, uppercase names first. A
+proxy is `http://host:port`, optionally with a trailing `/`: no credentials,
+path, query or other scheme, since a credential in an environment variable ends
+up in crash reports.
+
+A `NO_PROXY` entry is a host name matched exactly, `.domain` matching the
+domain's subdomains (not the domain itself), or an IP address matched as a
+prefix. `*` and CIDR ranges match nothing.
 """.
--spec proxy_options(fun((string()) -> string() | false)) ->
+-spec proxy_options(#{string() => string()}) ->
     {ok, [{https_proxy, {{string(), inet:port_number()}, [string()]}}]}
     | {error, {bad_proxy, binary()}}.
-proxy_options(Get) ->
-    case proxy(Get("HTTPS_PROXY")) of
-        none -> {ok, []};
-        {ok, HostPort} -> {ok, [{https_proxy, {HostPort, no_proxy(Get("NO_PROXY"))}}]};
-        error -> {error, {bad_proxy, ~"HTTPS_PROXY"}}
+proxy_options(Env) ->
+    case proxy(var(Env, "HTTPS_PROXY", "https_proxy")) of
+        none ->
+            {ok, []};
+        {ok, HostPort} ->
+            {ok, [{https_proxy, {HostPort, no_proxy(var(Env, "NO_PROXY", "no_proxy"))}}]};
+        error ->
+            {error, {bad_proxy, ~"HTTPS_PROXY"}}
     end.
 
-env(Name) ->
-    case os:getenv(Name) of
-        false -> os:getenv(string:lowercase(Name));
-        Value -> Value
-    end.
+var(Env, Upper, Lower) ->
+    maps:get(Upper, Env, maps:get(Lower, Env, "")).
 
-proxy(false) ->
-    none;
 proxy("") ->
     none;
 proxy(Url) ->
     case uri_string:parse(Url) of
-        #{scheme := "http", host := [_ | _] = Host, port := Port, path := Path} = Parts when
-            is_integer(Port), Port > 0, Port < 65536, (Path =:= "" orelse Path =:= "/")
+        #{scheme := Scheme, host := [_ | _] = Host, port := Port, path := Path} = Parts when
+            is_integer(Port),
+            Port > 0,
+            Port < 65536,
+            (Path =:= "" orelse Path =:= "/"),
+            not is_map_key(userinfo, Parts),
+            not is_map_key(query, Parts),
+            not is_map_key(fragment, Parts)
         ->
-            case maps:with([userinfo, query, fragment], Parts) of
-                Extra when map_size(Extra) =:= 0 -> {ok, {Host, Port}};
+            case string:lowercase(Scheme) of
+                "http" -> {ok, {Host, Port}};
                 _ -> error
             end;
         _ ->
             error
     end.
 
-no_proxy(false) ->
-    [];
 no_proxy(List) ->
     [domain(E) || E0 <- string:split(List, ",", all), E <- [string:trim(E0)], E =/= ""].
 
-domain("." ++ Domain) -> "*." ++ Domain;
+%% httpc matches a `*.`-prefixed entry as a plain suffix, so keeping the dot
+%% matches subdomains only: `.svc.local` does not match `evilsvc.local`.
+domain("." ++ _ = Domain) -> "*." ++ Domain;
 domain(Host) -> Host.
