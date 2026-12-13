@@ -24,6 +24,8 @@ docker run -p 8080:8080 \
 | `SEKISHO_DB_CA_FILE` | yes | PEM file of the CA that signed the Postgres server certificate. |
 | `SEKISHO_ADMIN_TOKEN` | yes | bearer token guarding `/admin/*`. |
 | `PORT` | no | listener port (default 8080). |
+| `RELEASE_COOKIE` | no | Erlang distribution cookie. Distribution and epmd listen on loopback only. Unset, the node picks a random cookie at start; set it (from a secret, at least 32 characters of `[0-9A-Za-z_]`) to use `bin/sekisho eval` in the container. Every container in the pod shares its loopback and so can reach distribution: run no untrusted sidecar, and do not share the node's `/tmp` with another container. |
+| `RELX_OUT_FILE_PATH` | no | where the start script writes the rendered `vm.args` (it holds the cookie) and the node its crash dumps; default `/tmp/sekisho`, created mode 700. Must be writable; the image runs with a read-only root filesystem otherwise. |
 | `HTTPS_PROXY`, `NO_PROXY` | no | send upstream calls through an HTTP proxy, `http://host:port` without credentials. `NO_PROXY` takes host names, `.domain` and IP addresses; CIDR ranges and `*` are refused. A malformed value refuses to boot. Through a proxy, upstreams must be host names. `HTTP_PROXY` is not read ([ADR 0016](docs/adr/0016-outbound-proxy.md)). |
 
 The schema is created at boot (`kura_migrator:migrate/1`). Check `GET /health`.
