@@ -516,10 +516,18 @@ unserved(Code) ->
 %% A request that never connected cost nothing. Any other failure (a timeout,
 %% a connection cut mid-response) may have reached the provider, which bills
 %% what it generated, so it is charged the estimate.
-failed(Key, _Model, _Estimate, {failed_connect, _}) ->
-    sekisho_spend:release(Key);
-failed(Key, Model, Estimate, _Reason) ->
-    account(Key, Model, estimated(Key, Model, Estimate)).
+failed(Key, Model, Estimate, Reason) ->
+    case unsent(Reason) of
+        true -> sekisho_spend:release(Key);
+        false -> account(Key, Model, estimated(Key, Model, Estimate))
+    end.
+
+%% Errors raised before any byte reached the provider: no connection, an
+%% upstream the proxy cannot carry safely, or the HTTP client restarting (ADR 0016).
+unsent({failed_connect, _}) -> true;
+unsent(untunnelable_host) -> true;
+unsent(http_client_unavailable) -> true;
+unsent(_Reason) -> false.
 
 %% A 200 whose usage cannot be read is charged the estimate made before the
 %% request, and audited.
@@ -586,7 +594,7 @@ estimate(embeddings, _Body, Encoded) ->
 %% usage is accounted only on the final 200. Streaming is never retried (a partial
 %% stream may already have reached the client).
 request_with_retries(Request, HttpOpts, Attempt) ->
-    Result = httpc:request(post, Request, HttpOpts, [{body_format, binary}]),
+    Result = sekisho_http:request(Request, HttpOpts, [{body_format, binary}]),
     case {retryable(Result), Attempt >= max_attempts()} of
         {true, false} ->
             backoff(Attempt),
@@ -598,6 +606,7 @@ request_with_retries(Request, HttpOpts, Attempt) ->
 %% Only a request that never connected is retried: any other error may have
 %% reached the provider, and a retry would be billed again.
 retryable({error, {failed_connect, _}}) -> true;
+retryable({error, http_client_unavailable}) -> true;
 retryable({ok, {{_, Code, _}, _, _}}) -> lists:member(Code, [429, 500, 503, 529]);
 retryable(_) -> false.
 
@@ -639,7 +648,7 @@ stream(Code, Headers, Spec, Req0) ->
     HttpOpts = [{timeout, ?TIMEOUT}, {ssl, sekisho_http:ssl_opts()}],
     AsyncOpts = [{sync, false}, {stream, self}, {body_format, binary}],
     _ = process_flag(trap_exit, true),
-    case httpc:request(post, Request, HttpOpts, AsyncOpts) of
+    case sekisho_http:request(Request, HttpOpts, AsyncOpts) of
         {ok, ReqId} ->
             Estimate = estimate(chat, Body, Encoded),
             Guard = guard(ReqId, Key, Model, Estimate),
@@ -670,7 +679,7 @@ await_first(ReqId, Code, Headers, Req0, Spec) ->
             disconnected(ReqId, Spec, sse_new(), Why)
     after ?TIMEOUT ->
         %% The provider may have been generating all along: charge the estimate.
-        _ = httpc:cancel_request(ReqId),
+        ok = sekisho_http:cancel_request(ReqId),
         settle(Spec, sse_new()),
         error_reply(Req0, 504, ~"upstream timeout")
     end.
@@ -684,8 +693,11 @@ stream_error_status(Spec, Code) ->
     end.
 
 %% As `failed/4`: uncharged only if the request never connected.
-stream_failed(Spec, {failed_connect, _}) -> release(Spec);
-stream_failed(Spec, _Reason) -> settle(Spec, sse_new()).
+stream_failed(Spec, Reason) ->
+    case unsent(Reason) of
+        true -> release(Spec);
+        false -> settle(Spec, sse_new())
+    end.
 
 %% Relay each upstream chunk to the client, keeping only the usage it reports.
 relay(ReqId, Req, #{format := Format} = Spec, Sse) ->
@@ -707,7 +719,7 @@ relay(ReqId, Req, #{format := Format} = Spec, Sse) ->
         {'EXIT', _, Why} ->
             disconnected(ReqId, Spec, Sse, Why)
     after ?TIMEOUT ->
-        _ = httpc:cancel_request(ReqId),
+        ok = sekisho_http:cancel_request(ReqId),
         settle(Spec, Sse),
         ok = cowboy_req:stream_body(<<>>, fin, Req),
         Req
@@ -717,7 +729,7 @@ relay(ReqId, Req, #{format := Format} = Spec, Sse) ->
 %% the request may have cost, and end the process.
 -spec disconnected(reference(), map(), sse(), term()) -> no_return().
 disconnected(ReqId, Spec, Sse, Why) ->
-    _ = httpc:cancel_request(ReqId),
+    ok = sekisho_http:cancel_request(ReqId),
     settle(Spec, Sse),
     exit(Why).
 
@@ -738,7 +750,7 @@ guard(ReqId, Key, Model, Estimate) ->
             {Owner, release} ->
                 sekisho_spend:release(Key);
             {'DOWN', Ref, process, Owner, _} ->
-                _ = httpc:cancel_request(ReqId),
+                ok = sekisho_http:cancel_request(ReqId),
                 account(Key, Model, Estimate)
         end
     end).

@@ -9,11 +9,21 @@
 start(_StartType, _StartArgs) ->
     case db_tls(kura_repo:config(sekisho_repo)) of
         ok ->
-            ok = run_migrations(),
             ok = sekisho_spend:check_config(),
-            sekisho_sup:start_link();
+            start_with_proxy();
         {error, _} = Err ->
             ?LOG_ERROR(#{event => db_ca_file_unusable, variable => ~"SEKISHO_DB_CA_FILE"}),
+            Err
+    end.
+
+%% Only the variable's name is logged: a proxy URL can carry a credential.
+start_with_proxy() ->
+    case sekisho_http:proxy_config() of
+        {ok, _} ->
+            ok = run_migrations(),
+            sekisho_sup:start_link();
+        {error, {bad_proxy, Variable}} = Err ->
+            ?LOG_ERROR(#{event => proxy_unusable, variable => Variable}),
             Err
     end.
 

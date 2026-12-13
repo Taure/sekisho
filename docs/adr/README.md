@@ -33,3 +33,4 @@ a merged ADR - supersede it.
 | [0013](0013-db-tls-and-credential-binding.md) | Postgres over TLS with SCRAM, credentials bound to their upstream |
 | [0014](0014-run-ids.md) | Run IDs on every request |
 | [0015](0015-spend-limits.md) | Spend limits in currency |
+| [0016](0016-outbound-proxy.md) | Outbound calls through an HTTP proxy |

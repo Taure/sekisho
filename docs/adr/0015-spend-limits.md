@@ -92,9 +92,10 @@ the request is forwarded and before the provider credential is resolved:
     pull in input the estimate cannot see and carry per-use fees.
 
   Keys without a limit keep ADR 0008's behaviour.
-- **Errors may cost money.** A non-streaming request is retried only when it
-  never connected (`failed_connect`) or the provider answered `429`, `500`,
-  `503` or `529`. A timeout or a connection cut mid-response may have reached the
+- **Errors may cost money.** A request that never left sekisho (no connection,
+  an upstream the proxy cannot carry safely, the HTTP client restarting; ADR
+  0016) is released. A non-streaming request is retried only when it never
+  connected or the provider answered `429`, `500`, `503` or `529`. A timeout or a connection cut mid-response may have reached the
   provider, which bills what it generated, so it is not retried and is charged.
   Of the error statuses, only a `4xx` and `500`, `501`, `503`, `505`, `529` mean
   the request was not served and is released; any other `5xx` (`502`, `504`,

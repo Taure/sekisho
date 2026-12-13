@@ -24,6 +24,7 @@ docker run -p 8080:8080 \
 | `SEKISHO_DB_CA_FILE` | yes | PEM file of the CA that signed the Postgres server certificate. |
 | `SEKISHO_ADMIN_TOKEN` | yes | bearer token guarding `/admin/*`. |
 | `PORT` | no | listener port (default 8080). |
+| `HTTPS_PROXY`, `NO_PROXY` | no | send upstream calls through an HTTP proxy, `http://host:port` without credentials. `NO_PROXY` takes host names, `.domain` and IP addresses; CIDR ranges and `*` are refused. A malformed value refuses to boot. Through a proxy, upstreams must be host names. `HTTP_PROXY` is not read ([ADR 0016](docs/adr/0016-outbound-proxy.md)). |
 
 The schema is created at boot (`kura_migrator:migrate/1`). Check `GET /health`.
 
