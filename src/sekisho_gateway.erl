@@ -16,6 +16,7 @@ See ADR 0012.
 
 -export([forward/3, stream/4]).
 %% Pure helpers, exported for unit tests.
+-export([limited_request/2]).
 -export([key_from_headers/1, run_id/2, target_url/6, rewrite_body/4, usage/3, usage_only/1]).
 -export([sse_new/0, sse_scan/3, sse_usage/4, reason_tag/1, streamed/0]).
 -export([valid_model/3]).
@@ -192,56 +193,103 @@ forward_authorized(Lane, Op, Key, BodyMap) ->
     case valid_model(Format, AuthMode, Model) of
         true ->
             case spend(Format, Op, Key, Model, BodyMap) of
-                ok -> forward_model(Format, Op, Key, BodyMap, Model, Upstream);
+                {ok, Held} -> forward_model(Format, Op, Held, BodyMap, Model, Upstream);
                 {status, _, _, _} = Refused -> Refused
             end;
         false ->
             {status, 400, json_headers(), json(#{error => ~"invalid model"})}
     end.
 
-%% Spend limits (ADR 0015) are checked before the credential is resolved. The
-%% request's worst case - its input estimated from its size plus its output cap -
-%% is reserved against every limit, so one request cannot run far past a limit.
+%% Spend limits (ADR 0015) are enforced before the credential is resolved. The
+%% request's worst case - its input estimated from its size plus its output
+%% cap - is held against every limit until the request is charged, so neither
+%% one request nor many in flight can run far past a limit.
 spend(Format, Op, Key, Model, BodyMap) ->
     case sekisho_spend:applies(Key) of
-        false -> ok;
-        true -> spend_priced(Format, Op, Key, Model, BodyMap)
+        false -> {ok, Key};
+        true -> spend_limited(Format, Op, Key, Model, BodyMap)
     end.
 
-spend_priced(Format, Op, Key, Model, BodyMap) ->
-    case sekisho_pricing:priced(Model) of
-        true ->
+spend_limited(Format, Op, Key, Model, BodyMap) ->
+    case limited_request(Model, BodyMap) of
+        ok ->
             Capped = output_cap(Format, Op, BodyMap),
             Encoded = iolist_to_binary(json:encode(Capped)),
-            Reserve = sekisho_pricing:cost_micros(Model, estimate(Op, Capped, Encoded)),
-            spend_checked(Key, Model, Reserve);
-        false ->
-            spend_refused(Key, Model, unpriced),
-            bad_request(~"model not priced")
+            WorstCase = sekisho_pricing:cost_micros(Model, estimate(Op, Capped, Encoded)),
+            spend_reserved(Key, Model, WorstCase);
+        {refuse, Event, Message} ->
+            spend_audit(Event, Key, Model, #{}),
+            bad_request(Message)
     end.
 
-spend_checked(Key, Model, Reserve) ->
-    case sekisho_spend:check(Key, Reserve) of
-        ok ->
-            ok;
+-doc """
+Whether a request can be priced in advance, which a spend limit needs: a model
+with its own price, output caps that are positive integers, and no
+provider-side tools (`tools[].type` other than `custom` or `function`,
+`mcp_servers`, `container`), whose usage and fees the worst case cannot include.
+""".
+-spec limited_request(binary(), map()) -> ok | {refuse, binary(), binary()}.
+limited_request(Model, BodyMap) ->
+    case {sekisho_pricing:priced(Model), caps_valid(BodyMap), server_side(BodyMap)} of
+        {false, _, _} -> {refuse, ~"model_unpriced", ~"model not priced"};
+        {_, false, _} -> {refuse, ~"spend_request_refused", ~"invalid output cap"};
+        {_, _, true} -> {refuse, ~"spend_request_refused", ~"server-side tools not allowed"};
+        {true, true, false} -> ok
+    end.
+
+caps_valid(Body) ->
+    [] =:=
+        [
+            Cap
+         || Cap <- [~"max_tokens", ~"max_completion_tokens"],
+            not cap_valid(maps:get(Cap, Body, absent))
+        ].
+
+cap_valid(absent) -> true;
+cap_valid(N) -> is_integer(N) andalso N > 0.
+
+server_side(#{~"mcp_servers" := _}) -> true;
+server_side(#{~"container" := _}) -> true;
+server_side(#{~"tools" := Tools}) when is_list(Tools) -> lists:any(fun server_tool/1, Tools);
+server_side(#{~"tools" := _}) -> true;
+server_side(_Body) -> false.
+
+server_tool(#{~"type" := Type}) -> not lists:member(Type, [~"custom", ~"function"]);
+server_tool(Tool) -> not is_map(Tool).
+
+spend_reserved(Key, Model, WorstCase) ->
+    case sekisho_spend:reserve(Key, WorstCase) of
+        {ok, Held} ->
+            {ok, Held};
         {exceeded, Scope} ->
-            spend_refused(Key, Model, Scope),
-            {status, 429, json_headers(),
-                json(#{error => ~"spend limit exceeded", limit => atom_to_binary(Scope)})};
+            Limit = atom_to_binary(Scope),
+            spend_audit(~"spend_limit_exceeded", Key, Model, #{limit => Limit}),
+            {status, 429, spend_headers(Scope),
+                json(#{error => ~"spend limit exceeded", limit => Limit})};
         {error, Reason} ->
             ?LOG_ERROR(#{
-                event => spend_check_failed, virtual_key_id => maps:get(id, Key), reason => Reason
+                event => spend_check_failed,
+                virtual_key_id => maps:get(id, Key),
+                reason => reason_tag(Reason)
             }),
             {status, 503, json_headers(), json(#{error => ~"spend check unavailable"})}
     end.
 
-spend_refused(Key, Model, Limit) ->
+%% Only the daily limit frees up by itself: at the next 00:00 UTC.
+spend_headers(daily) ->
+    {_, Time} = calendar:universal_time(),
+    Left = 86400 - calendar:time_to_seconds(Time),
+    (json_headers())#{~"retry-after" => integer_to_binary(Left)};
+spend_headers(_Scope) ->
+    json_headers().
+
+spend_audit(Event, Key, Model, Detail) ->
     _ = sekisho_audit:write(#{
-        event => ~"spend_limit_exceeded",
+        event => Event,
         virtual_key_id => maps:get(id, Key),
         team => maps:get(team, Key),
         model => Model,
-        detail => sekisho_ledger:with_run_id(Key, #{limit => atom_to_binary(Limit)})
+        detail => sekisho_ledger:with_run_id(Key, Detail)
     }),
     ok.
 
@@ -325,11 +373,21 @@ request(Format, Op, Key, Model, Estimate, Request) ->
             account(Key, Model, response_usage(Format, Op, Key, Model, Estimate, RespBody)),
             {status, 200, json_headers(), RespBody};
         {ok, {{_, Code, _}, _RespHeaders, RespBody}} ->
+            sekisho_spend:release(Key),
             {status, Code, json_headers(), upstream_error_body(Code, RespBody)};
         {error, Reason} ->
             ?LOG_ERROR(#{event => upstream_request_failed, reason => reason_tag(Reason)}),
+            failed(Key, Model, Estimate, Reason),
             {status, 502, json_headers(), json(#{error => ~"upstream error"})}
     end.
+
+%% A request that never connected cost nothing. Any other failure (a timeout,
+%% a connection cut mid-response) may have reached the provider, which bills
+%% what it generated, so it is charged the estimate.
+failed(Key, _Model, _Estimate, {failed_connect, _}) ->
+    sekisho_spend:release(Key);
+failed(Key, Model, Estimate, _Reason) ->
+    account(Key, Model, estimated(Key, Model, Estimate)).
 
 %% A 200 whose usage cannot be read is charged the estimate made before the
 %% request, and audited.
@@ -403,7 +461,9 @@ request_with_retries(Request, HttpOpts, Attempt) ->
             Result
     end.
 
-retryable({error, _}) -> true;
+%% Only a request that never connected is retried: any other error may have
+%% reached the provider, and a retry would be billed again.
+retryable({error, {failed_connect, _}}) -> true;
 retryable({ok, {{_, 429, _}, _, _}}) -> true;
 retryable({ok, {{_, Code, _}, _, _}}) when Code >= 500, Code =< 599 -> true;
 retryable(_) -> false.
@@ -453,6 +513,7 @@ stream(Code, Headers, Spec, Req0) ->
             await_first(ReqId, Code, Headers, Req0, Spec#{estimate => Estimate, guard => Guard});
         {error, Reason} ->
             ?LOG_ERROR(#{event => upstream_stream_failed, reason => reason_tag(Reason)}),
+            sekisho_spend:release(Key),
             error_reply(Req0, 502, ~"upstream error")
     end.
 
@@ -469,16 +530,21 @@ await_first(ReqId, Code, Headers, Req0, Spec) ->
             release(Spec),
             passthrough_reply(Req0, UpCode, upstream_error_body(UpCode, UpBody));
         {http, {ReqId, {error, Reason}}} ->
-            release(Spec),
+            stream_failed(Spec, Reason),
             ?LOG_ERROR(#{event => upstream_stream_error, reason => reason_tag(Reason)}),
             error_reply(Req0, 502, ~"upstream error");
         {'EXIT', _, Why} ->
             disconnected(ReqId, Spec, sse_new(), Why)
     after ?TIMEOUT ->
+        %% The provider may have been generating all along: charge the estimate.
         _ = httpc:cancel_request(ReqId),
-        release(Spec),
+        settle(Spec, sse_new()),
         error_reply(Req0, 504, ~"upstream timeout")
     end.
+
+%% As `failed/4`: uncharged only if the request never connected.
+stream_failed(Spec, {failed_connect, _}) -> release(Spec);
+stream_failed(Spec, _Reason) -> settle(Spec, sse_new()).
 
 %% Relay each upstream chunk to the client, keeping only the usage it reports.
 relay(ReqId, Req, #{format := Format} = Spec, Sse) ->
@@ -529,7 +595,7 @@ guard(ReqId, Key, Model, Estimate) ->
             {Owner, usage, Usage} ->
                 account(Key, Model, Usage);
             {Owner, release} ->
-                ok;
+                sekisho_spend:release(Key);
             {'DOWN', Ref, process, Owner, _} ->
                 _ = httpc:cancel_request(ReqId),
                 account(Key, Model, Estimate)

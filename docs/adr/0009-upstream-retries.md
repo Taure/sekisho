@@ -5,7 +5,9 @@ Date: 2026-06-01
 ## Status
 
 Accepted (v0.1). Refines the forward path from
-[ADR 0001](0001-gateway-security-model.md).
+[ADR 0001](0001-gateway-security-model.md). Amended by
+[ADR 0015](0015-spend-limits.md): only a request that never connected is
+retried, and other transport errors are charged their estimate.
 
 ## Context
 

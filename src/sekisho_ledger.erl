@@ -31,6 +31,7 @@ record(#{id := KeyId, team := Team} = Key, Model, Usage) ->
     Result = sekisho_repo:transaction(fun() ->
         {ok, _} = insert_usage(Key, Model, Usage, CostMicros),
         {ok, _} = bump_spent(Key, In + Out + Cc + Cr, CostMicros),
+        ok = drop_reservation(Key),
         ok
     end),
     %% Audit is written after the accounting commits (and through the serialised
@@ -101,3 +102,11 @@ bump_spent(#{id := KeyId}, Tokens, CostMicros) ->
         ~"UPDATE sekisho_virtual_keys SET spent_tokens = spent_tokens + $1, spent_cost_micros = spent_cost_micros + $2, updated_at = now() WHERE id = $3",
         [Tokens, CostMicros, KeyId]
     ).
+
+%% The request's spend reservation (ADR 0015) ends with its charge, in the same
+%% transaction, so the amount is never counted twice or not at all.
+drop_reservation(#{spend_reservation := Id}) ->
+    {ok, _} = sekisho_repo:query(~"DELETE FROM sekisho_spend_reservations WHERE id = $1", [Id]),
+    ok;
+drop_reservation(_Key) ->
+    ok.

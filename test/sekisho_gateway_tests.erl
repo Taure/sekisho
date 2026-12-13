@@ -153,8 +153,12 @@ stream_usage_anthropic_cached_test() ->
 
 %% --- retryable (ADR 0009) ---
 
-retryable_on_transport_error_test() ->
-    ?assert(sekisho_gateway:retryable({error, timeout})).
+%% Only a request that never connected is retried; anything else may have
+%% reached the provider and been billed (ADR 0015).
+retryable_on_connect_failure_test() ->
+    ?assert(sekisho_gateway:retryable({error, {failed_connect, []}})),
+    ?assertNot(sekisho_gateway:retryable({error, timeout})),
+    ?assertNot(sekisho_gateway:retryable({error, socket_closed_remotely})).
 
 retryable_on_429_test() ->
     ?assert(sekisho_gateway:retryable({ok, {{~"HTTP/1.1", 429, ~"Too Many Requests"}, [], ~"{}"}})).
@@ -399,3 +403,41 @@ run_id_required_by_run_limit_test() ->
     ?assertEqual(
         {ok, undefined}, sekisho_gateway:run_id(#{}, #{run_cost_limit_micros => undefined})
     ).
+
+%% --- limited_request (ADR 0015) ---
+
+limited_request_test() ->
+    Prev = application:get_env(sekisho, pricing),
+    application:set_env(sekisho, pricing, #{~"m" => #{input => 1, output => 1}}),
+    try
+        Ok = #{~"max_tokens" => 10},
+        ?assertEqual(ok, sekisho_gateway:limited_request(~"m", Ok)),
+        ?assertEqual(ok, sekisho_gateway:limited_request(~"m", #{})),
+        ?assertMatch({refuse, ~"model_unpriced", _}, sekisho_gateway:limited_request(~"x", Ok)),
+        [
+            ?assertMatch(
+                {refuse, ~"spend_request_refused", _}, sekisho_gateway:limited_request(~"m", B)
+            )
+         || B <- [
+                #{~"max_tokens" => 0},
+                #{~"max_completion_tokens" => -1},
+                #{~"max_tokens" => ~"10"},
+                #{~"tools" => [#{~"type" => ~"web_fetch_20250910"}]},
+                #{~"tools" => [~"not a map"]},
+                #{~"tools" => null},
+                #{~"mcp_servers" => [#{}]},
+                #{~"container" => #{}}
+            ]
+        ],
+        ?assertEqual(
+            ok,
+            sekisho_gateway:limited_request(~"m", #{
+                ~"tools" => [#{~"type" => ~"function"}, #{~"type" => ~"custom"}, #{~"name" => ~"t"}]
+            })
+        )
+    after
+        case Prev of
+            {ok, V} -> application:set_env(sekisho, pricing, V);
+            undefined -> application:unset_env(sekisho, pricing)
+        end
+    end.

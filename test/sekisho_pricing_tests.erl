@@ -66,7 +66,7 @@ priced_test() ->
         ?assert(sekisho_pricing:priced(~"m")),
         ?assertNot(sekisho_pricing:priced(~"other")),
         application:set_env(sekisho, pricing, #{default => #{input => 1}}),
-        ?assert(sekisho_pricing:priced(~"other")),
+        ?assertNot(sekisho_pricing:priced(~"other")),
         application:unset_env(sekisho, pricing),
         ?assertNot(sekisho_pricing:priced(~"m"))
     after
