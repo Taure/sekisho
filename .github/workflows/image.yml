@@ -168,8 +168,10 @@ jobs:
         # An image scan sees the release's Erlang applications only as
         # pkg:otp, which Trivy cannot match; rebar.lock gives pkg:hex. Neither
         # covers CVEs in ERTS or OTP itself.
+        env:
+          TAG: ${{ needs.tag.outputs.tag }}
         run: |
-          syft scan dir:src --select-catalogers erlang-rebar-lock-cataloger -o spdx-json=deps.spdx.json
+          syft scan dir:src --source-name sekisho --source-version "${TAG#v}" --override-default-catalogers erlang-rebar-lock-cataloger -o spdx-json=deps.spdx.json
           trivy sbom --exit-code 1 --severity HIGH,CRITICAL --ignore-unfixed deps.spdx.json
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
