@@ -130,6 +130,11 @@ jobs:
       contents: read
       packages: read
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ needs.tag.outputs.tag }}
+          path: src
+          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: digest-*
@@ -151,16 +156,21 @@ jobs:
           tar -xzf trivy.tgz -C bin trivy
           tar -xzf syft.tgz -C bin syft
           echo "$PWD/bin" >> "$GITHUB_PATH"
-      - name: SBOM and Trivy gate per architecture (high and critical fail)
+      - name: Trivy gate on each architecture's image (high and critical fail)
         run: |
           for f in digest-*; do
             arch=${f#digest-}
             ref="$IMAGE@$(cat "$f")"
             trivy image --exit-code 1 --severity HIGH,CRITICAL --ignore-unfixed "$ref"
             syft scan "registry:$ref" -o "spdx-json=sbom-$arch.spdx.json"
-            # The release's own Erlang applications, which an image scan misses.
-            trivy sbom --exit-code 1 --severity HIGH,CRITICAL --ignore-unfixed "sbom-$arch.spdx.json"
           done
+      - name: Trivy gate on the Hex dependencies (high and critical fail)
+        # An image scan sees the release's Erlang applications only as
+        # pkg:otp, which Trivy cannot match; rebar.lock gives pkg:hex. Neither
+        # covers CVEs in ERTS or OTP itself.
+        run: |
+          syft scan dir:src --select-catalogers erlang-rebar-lock-cataloger -o spdx-json=deps.spdx.json
+          trivy sbom --exit-code 1 --severity HIGH,CRITICAL --ignore-unfixed deps.spdx.json
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sboms
@@ -204,8 +214,14 @@ jobs:
         id: index
         run: |
           sort digest-* > want
-          if docker buildx imagetools inspect "$IMAGE:$TAG" >/dev/null 2>&1; then
+          # A tag is never moved. Only "not found" lets this run create it; any
+          # other error stops it. A tag left unsigned by a failed run must be
+          # deleted by hand in the package settings before a re-run.
+          if out=$(docker buildx imagetools inspect "$IMAGE:$TAG" 2>&1); then
             echo "$IMAGE:$TAG already exists; a tag is never moved." >&2
+            exit 1
+          elif ! printf '%s' "$out" | grep -qi 'not found'; then
+            echo "Could not check whether $IMAGE:$TAG exists: $out" >&2
             exit 1
           fi
           refs=$(sed "s|^|$IMAGE@|" want | tr '\n' ' ')
