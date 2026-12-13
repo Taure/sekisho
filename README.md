@@ -17,6 +17,15 @@ It is a deployable Nova service on kura/Postgres, built security-first: provider
 credentials are encrypted at rest, virtual keys are stored hashed, and secrets
 are never logged or returned.
 
+## Install
+
+On Hex as `sekisho_erl` (the name `sekisho` belongs to an unrelated package).
+The application is still `sekisho`:
+
+```erlang
+{deps, [{sekisho, {pkg, sekisho_erl}}]}.
+```
+
 ## How it works
 
 Three wire-compatible lanes, four upstreams, no format translation:
