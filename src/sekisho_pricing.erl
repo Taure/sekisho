@@ -22,11 +22,15 @@ integer, so all arithmetic is exact). A model with no entry falls back to
 `default`; with no `default` either, the cost is 0 and the request is logged - so
 a missing price never blocks or mis-charges a forward, it is just visibly
 unpriced.
+
+Under a spend limit (ADR 0015) a model also needs `context_tokens`, its context
+window: the worst case of a request is its whole window as input, since the
+input a request costs cannot be known from its size.
 """.
 
 -include_lib("kernel/include/logger.hrl").
 
--export([cost_micros/2, priced/1]).
+-export([cost_micros/2, priced/1, worst_case_micros/2]).
 
 -define(PER_MILLION, 1_000_000).
 
@@ -39,18 +43,42 @@ cost_micros(Model, Usage) ->
     end.
 
 -doc """
-True when `Model` has its own entry in the price table, with all four rates as
-non-negative integers. The `default` entry does not count: under a spend limit
-(ADR 0015) an unlisted model, or an alias of an expensive one, must not be
-charged at a default rate; and a missing rate would make those tokens free.
+True when `Model` can be priced under a spend limit: it has its own entry in the
+price table, with all four rates as non-negative integers and `context_tokens`
+as a positive integer. The `default` entry does not count: an unlisted model, or
+an alias of an expensive one, must not be charged at a default rate; and a
+missing rate would make those tokens free.
 """.
 -spec priced(binary()) -> boolean().
 priced(Model) ->
     case application:get_env(sekisho, pricing, #{}) of
-        #{Model := #{input := I, output := O, cache_creation := C, cache_read := R}} ->
+        #{
+            Model := #{
+                input := I, output := O, cache_creation := C, cache_read := R, context_tokens := Ctx
+            }
+        } when is_integer(Ctx), Ctx > 0 ->
             lists:all(fun(Rate) -> is_integer(Rate) andalso Rate >= 0 end, [I, O, C, R]);
         _ ->
             false
+    end.
+
+-doc """
+The most a request for `Model` with `Output` output tokens can cost, in micros,
+rounded up: its context window as input at the dearer of the input and
+cache-write rates, plus its output. Only for a model `priced/1` accepts.
+""".
+-spec worst_case_micros(binary(), non_neg_integer()) -> non_neg_integer().
+worst_case_micros(Model, Output) ->
+    case application:get_env(sekisho, pricing, #{}) of
+        #{Model := #{context_tokens := Ctx, input := I, output := O, cache_creation := C}} when
+            is_integer(Ctx), is_integer(I), is_integer(O), is_integer(C)
+        ->
+            InputRate =
+                case I >= C of
+                    true -> I;
+                    false -> C
+                end,
+            (Ctx * InputRate + Output * O + ?PER_MILLION - 1) div ?PER_MILLION
     end.
 
 rates(Model) ->

@@ -106,7 +106,8 @@ tokens) in the release config; unpriced models record at cost 0 and are logged
 {sekisho, [
   {pricing, #{
     ~"claude-sonnet-5-5" => #{input => 2000000, output => 10000000,
-                              cache_creation => 2500000, cache_read => 100000}
+                              cache_creation => 2500000, cache_read => 100000,
+                              context_tokens => 200000}
   }}
 ]}
 ```
@@ -114,7 +115,9 @@ tokens) in the release config; unpriced models record at cost 0 and are logged
 To cap everything the gateway spends, set `{sekisho, [{spend_limit_micros, N}]}`
 in the same currency micros. Per-key limits are set when a key is issued (below).
 Whenever a spend limit applies, a model without its own price entry is refused
-(a `default` entry is not enough, and the entry needs all four rates), and so
+(a `default` entry is not enough, and the entry needs all four rates and
+`context_tokens`, the model's context window: each request holds its whole
+window at the input rate plus its output cap until it is charged), and so
 are output caps that are not positive integers, request fields the gateway
 cannot price (such as `service_tier`, `modalities`, `prediction`) and
 provider-side tools (web search, MCP servers, code execution). A global value

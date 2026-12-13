@@ -37,9 +37,13 @@ the request is forwarded and before the provider credential is resolved:
   refuses every request. A global value that is set but is not a non-negative
   integer (a string or float from a templated config, a negative number) counts
   as `0` and is logged, so a typo stops spend instead of lifting the limit.
-- **Worst case.** A request's worst case is the cost of its input estimated from
-  its size (bytes / 4) plus its output cap (ADR 0012's output cap, so every chat
-  request has one) times its `n`.
+- **Worst case.** A request's worst case is its model's whole context window as
+  input, at the dearer of the input and cache-write rates, plus its output cap
+  (ADR 0012's output cap, so every chat request has one) times its `n`. The input
+  a request costs cannot be known from its size: an image or a document fetched
+  by URL, a short base64 image or text of one-character tokens can cost 50 to
+  100 times its bytes / 4. The window is the only bound the provider enforces,
+  so the price entry of a model used under a limit carries `context_tokens`.
 - **Reservation.** A request is admitted only if, for every limit that applies,
   what is spent, plus the worst case of every admitted request not yet charged,
   plus its own worst case, stays within the limit. Its worst case is then held
@@ -59,7 +63,7 @@ the request is forwarded and before the provider credential is resolved:
 - **Requests that can be priced.** When any limit applies, a request is refused
   with `400` unless it can be priced in advance:
   - the model has its own price entry with all four rates as non-negative
-    integers (`model not priced`). ADR 0008's `default` entry does not count: an
+    integers and `context_tokens` as a positive integer (`model not priced`). ADR 0008's `default` entry does not count: an
     unlisted model, or an alias of an expensive one, would be charged at the
     default rate; and a missing rate would make those tokens free;
   - `max_tokens` and `max_completion_tokens`, when present, are positive
@@ -109,11 +113,15 @@ the request is forwarded and before the provider credential is resolved:
   global limit is set: fine at an agent's request rate, a bottleneck at
   thousands of requests per second.
 - `connection: close` costs a TLS handshake per upstream request.
-- A limit is held at its worst case, so the last part of a budget is only usable
-  by requests small enough to fit: a request with a 64 000-token output cap needs
-  that much headroom even if it uses 100 tokens.
-- The input estimate is approximate. A request whose real input costs more than
-  its estimate can overshoot by the difference.
+- A limit is held at its worst case, which is large: a full context window. On a
+  model at USD 2 per million input tokens with a 128 000-token window, each
+  request holds about USD 0.26 until it is charged, so a USD 0.75 per-run limit
+  admits at most two requests at once, and the last USD 0.26 or so of any limit
+  is never usable. A request releases its hold as soon as it is charged, so an
+  agent making one call at a time only meets this near the end of a limit.
+- A limit is never exceeded by the input a request sends. It can still be
+  exceeded by a price table that is wrong: a rate or a context window below the
+  provider's.
 - A charged estimate after a timeout may be more or less than the provider
   bills; the ledger marks it with a `usage_estimated` audit entry.
 - The run ID is chosen by the client (ADR 0014). A per-run limit bounds an honest

@@ -201,9 +201,9 @@ forward_authorized(Lane, Op, Key, BodyMap) ->
     end.
 
 %% Spend limits (ADR 0015) are enforced before the credential is resolved. The
-%% request's worst case - its input estimated from its size plus its output
-%% cap - is held against every limit until the request is charged, so neither
-%% one request nor many in flight can run far past a limit.
+%% request's worst case - its model's whole context window as input plus its
+%% output cap - is held against every limit until the request is charged, so
+%% neither one request nor many in flight can run past a limit.
 spend(Format, Op, Key, Model, BodyMap) ->
     case sekisho_spend:applies(Key) of
         false -> {ok, Key};
@@ -213,10 +213,12 @@ spend(Format, Op, Key, Model, BodyMap) ->
 spend_limited(Format, Op, Key, Model, BodyMap) ->
     case limited_request(Format, Op, Model, BodyMap) of
         ok ->
-            Capped = output_cap(Format, Op, BodyMap),
-            Encoded = iolist_to_binary(json:encode(Capped)),
-            WorstCase = sekisho_pricing:cost_micros(Model, estimate(Op, Capped, Encoded)),
-            spend_reserved(Key, Model, WorstCase);
+            Output =
+                case Op of
+                    chat -> max_output(output_cap(Format, Op, BodyMap), 0);
+                    embeddings -> 0
+                end,
+            spend_reserved(Key, Model, sekisho_pricing:worst_case_micros(Model, Output));
         {refuse, Event, Message} ->
             spend_audit(Event, Key, Model, #{}),
             bad_request(Message)

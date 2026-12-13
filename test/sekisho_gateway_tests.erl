@@ -409,7 +409,9 @@ run_id_required_by_run_limit_test() ->
 limited_request_test() ->
     Prev = application:get_env(sekisho, pricing),
     application:set_env(sekisho, pricing, #{
-        ~"m" => #{input => 1, output => 1, cache_creation => 1, cache_read => 1},
+        ~"m" => #{
+            input => 1, output => 1, cache_creation => 1, cache_read => 1, context_tokens => 8
+        },
         ~"half" => #{input => 1, output => 1}
     }),
     try

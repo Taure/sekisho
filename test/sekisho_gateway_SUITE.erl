@@ -1785,7 +1785,15 @@ spend_msg() ->
 with_spend_pricing(Fun) ->
     Prev = application:get_env(sekisho, pricing),
     Rate = 1_000_000_000,
-    Rates = #{input => Rate, output => Rate, cache_creation => Rate, cache_read => Rate},
+    %% A 12-token context window keeps each worst case at 22_000 (12 input and
+    %% 10 output tokens at 1_000 micros each); a request is charged 18_000.
+    Rates = #{
+        input => Rate,
+        output => Rate,
+        cache_creation => Rate,
+        cache_read => Rate,
+        context_tokens => 12
+    },
     application:set_env(sekisho, pricing, #{
         ~"claude" => Rates, ~"slow-claude" => Rates, ~"timeout-claude" => Rates, ~"m" => Rates
     }),
