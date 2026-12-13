@@ -53,6 +53,24 @@
     run_id_recorded_streaming/1,
     run_id_required/1,
     invalid_run_id_rejected/1,
+    spend_limit_key/1,
+    spend_limit_daily/1,
+    spend_limit_run/1,
+    spend_limit_global/1,
+    spend_unpriced_refused/1,
+    spend_limits_via_admin/1,
+    spend_concurrent_requests_held/1,
+    spend_reservation_released/1,
+    spend_streaming_charged/1,
+    spend_n_multiplies_worst_case/1,
+    spend_server_tools_refused/1,
+    spend_default_price_not_enough/1,
+    spend_invalid_global_fails_closed/1,
+    spend_check_failure_refuses/1,
+    spend_expired_reservation_charged/1,
+    spend_unknown_field_refused/1,
+    spend_gateway_timeout_charged/1,
+    spend_unknown_usage_charged_held/1,
     upstream_call_goes_through_proxy/1,
     ip_upstream_not_proxied/1,
     proxy_survives_client_restart/1,
@@ -121,6 +139,24 @@ all() ->
         run_id_recorded_streaming,
         run_id_required,
         invalid_run_id_rejected,
+        spend_limit_key,
+        spend_limit_daily,
+        spend_limit_run,
+        spend_limit_global,
+        spend_unpriced_refused,
+        spend_limits_via_admin,
+        spend_concurrent_requests_held,
+        spend_reservation_released,
+        spend_streaming_charged,
+        spend_n_multiplies_worst_case,
+        spend_server_tools_refused,
+        spend_default_price_not_enough,
+        spend_invalid_global_fails_closed,
+        spend_check_failure_refuses,
+        spend_expired_reservation_charged,
+        spend_unknown_field_refused,
+        spend_gateway_timeout_charged,
+        spend_unknown_usage_charged_held,
         upstream_call_goes_through_proxy,
         ip_upstream_not_proxied,
         proxy_survives_client_restart,
@@ -136,7 +172,7 @@ init_per_suite(Config) ->
     %% Start each run from a clean ledger/audit so chain verification and the
     %% no-body scan are deterministic regardless of prior runs.
     {ok, _} = sekisho_repo:query(
-        ~"TRUNCATE sekisho_audit_log, sekisho_usage_ledger, sekisho_virtual_keys, sekisho_upstreams",
+        ~"TRUNCATE sekisho_audit_log, sekisho_usage_ledger, sekisho_virtual_keys, sekisho_upstreams, sekisho_spend_reservations",
         []
     ),
     %% Reset the audit chain writer so its in-memory head matches the now-empty
@@ -532,6 +568,342 @@ invalid_run_id_rejected(Config) ->
         {401, _},
         post("/anthropic/v1/messages", ~"sk-sekisho-x-y", Msg, [{"x-sekisho-run-id", "a b"}])
     ).
+
+%% Spend limits (ADR 0015). Every token costs 1000 micros, so the stub's usage
+%% (11 in + 7 out) costs 18_000, and a request with `max_tokens: 10` reserves
+%% about 21_000 (its JSON is ~47 bytes, ~11 tokens, plus 10 output tokens).
+spend_limit_key(Config) ->
+    with_spend_pricing(fun() ->
+        UpId = stub_upstream(Config, ~"spend-key"),
+        {ok, #{id := KeyId, token := Token}} =
+            sekisho_keys:issue(~"team-spend", UpId, infinity, #{cost_limit_micros => 30_000}),
+        ?assertMatch({200, _}, post("/anthropic/v1/messages", Token, spend_msg())),
+        {Code, Body} = post("/anthropic/v1/messages", Token, spend_msg()),
+        ?assertEqual(429, Code),
+        ?assertEqual(#{~"error" => ~"spend limit exceeded", ~"limit" => ~"key"}, json:decode(Body)),
+        ?assertMatch([#{cost_micros := 18_000}], ledger_rows(KeyId)),
+        {ok, #{spent_cost_micros := 18_000}} = sekisho_upstreams_get_key(KeyId),
+        ?assertMatch(
+            [#{detail := #{~"limit" := ~"key"}} | _], audit_rows(~"spend_limit_exceeded", KeyId)
+        )
+    end).
+
+spend_limit_daily(Config) ->
+    with_spend_pricing(fun() ->
+        UpId = stub_upstream(Config, ~"spend-daily"),
+        {ok, #{id := KeyId, token := Token}} =
+            sekisho_keys:issue(~"team-spend", UpId, infinity, #{daily_cost_limit_micros => 30_000}),
+        ?assertMatch({200, _}, post("/anthropic/v1/messages", Token, spend_msg())),
+        {Code, Body} = post("/anthropic/v1/messages", Token, spend_msg()),
+        ?assertEqual(429, Code),
+        ?assertEqual(
+            #{~"error" => ~"spend limit exceeded", ~"limit" => ~"daily"}, json:decode(Body)
+        ),
+        %% spend from before today does not count
+        {ok, _} = sekisho_repo:query(
+            ~"UPDATE sekisho_usage_ledger SET inserted_at = now() - interval '2 days' WHERE virtual_key_id = $1",
+            [KeyId]
+        ),
+        ?assertMatch({200, _}, post("/anthropic/v1/messages", Token, spend_msg()))
+    end).
+
+spend_limit_run(Config) ->
+    with_spend_pricing(fun() ->
+        UpId = stub_upstream(Config, ~"spend-run"),
+        {ok, #{id := KeyId, token := Token}} =
+            sekisho_keys:issue(~"team-spend", UpId, infinity, #{run_cost_limit_micros => 30_000}),
+        Run = fun(R) -> [{"x-sekisho-run-id", R}] end,
+        {C0, B0} = post("/anthropic/v1/messages", Token, spend_msg()),
+        ?assertEqual({400, #{~"error" => ~"run id required"}}, {C0, json:decode(B0)}),
+        ?assertMatch({200, _}, post("/anthropic/v1/messages", Token, spend_msg(), Run("run-a"))),
+        {C1, B1} = post("/anthropic/v1/messages", Token, spend_msg(), Run("run-a")),
+        ?assertEqual({429, ~"run"}, {C1, maps:get(~"limit", json:decode(B1))}),
+        ?assertMatch({200, _}, post("/anthropic/v1/messages", Token, spend_msg(), Run("run-b"))),
+        ?assertMatch(
+            [#{detail := #{~"limit" := ~"run", ~"run_id" := ~"run-a"}} | _],
+            audit_rows(~"spend_limit_exceeded", KeyId)
+        )
+    end).
+
+spend_limit_global(Config) ->
+    with_spend_pricing(fun() ->
+        UpId = stub_upstream(Config, ~"spend-global"),
+        {ok, [Row]} = sekisho_repo:query(
+            ~"SELECT COALESCE(SUM(spent_cost_micros), 0)::bigint FROM sekisho_virtual_keys", []
+        ),
+        [Before] = maps:values(Row),
+        application:set_env(sekisho, spend_limit_micros, Before + 30_000),
+        try
+            {ok, #{token := T1}} = sekisho_keys:issue(~"team-g1", UpId, infinity),
+            {ok, #{token := T2}} = sekisho_keys:issue(~"team-g2", UpId, infinity),
+            ?assertMatch({200, _}, post("/anthropic/v1/messages", T1, spend_msg())),
+            %% a different key, but the gateway as a whole is out of room
+            {Code, Body} = post("/anthropic/v1/messages", T2, spend_msg()),
+            ?assertEqual({429, ~"global"}, {Code, maps:get(~"limit", json:decode(Body))})
+        after
+            application:unset_env(sekisho, spend_limit_micros)
+        end
+    end).
+
+spend_unpriced_refused(Config) ->
+    with_spend_pricing(fun() ->
+        UpId = stub_upstream(Config, ~"spend-unpriced"),
+        {ok, #{id := KeyId, token := Token}} =
+            sekisho_keys:issue(~"team-spend", UpId, infinity, #{cost_limit_micros => 1_000_000}),
+        Msg = (spend_msg())#{~"model" => ~"not-in-the-table"},
+        {Code, Body} = post("/anthropic/v1/messages", Token, Msg),
+        ?assertEqual({400, #{~"error" => ~"model not priced"}}, {Code, json:decode(Body)}),
+        ?assertEqual([], ledger_rows(KeyId)),
+        %% without a spend limit an unpriced model still passes (ADR 0008)
+        {ok, #{token := Free}} = sekisho_keys:issue(~"team-free", UpId, infinity),
+        ?assertMatch({200, _}, post("/anthropic/v1/messages", Free, Msg))
+    end).
+
+spend_limits_via_admin(Config) ->
+    os:putenv("SEKISHO_ADMIN_TOKEN", "admin-secret"),
+    UpId = stub_upstream(Config, ~"spend-admin"),
+    {C0, _} = admin_post("/admin/keys", ~"admin-secret", #{
+        team => ~"t-sa", upstream_id => UpId, daily_cost_limit_micros => -1
+    }),
+    ?assertEqual(400, C0),
+    {201, R} = admin_post("/admin/keys", ~"admin-secret", #{
+        team => ~"t-sa",
+        upstream_id => UpId,
+        cost_limit_micros => 15_000_000,
+        daily_cost_limit_micros => 1_000_000,
+        run_cost_limit_micros => 750_000
+    }),
+    #{~"id" := KeyId} = json:decode(R),
+    {ok, Key} = sekisho_upstreams_get_key(KeyId),
+    ?assertMatch(
+        #{
+            cost_limit_micros := 15_000_000,
+            daily_cost_limit_micros := 1_000_000,
+            run_cost_limit_micros := 750_000,
+            spent_cost_micros := 0
+        },
+        Key
+    ).
+
+%% Ten requests at once with room for one: each holds its worst case (~29_000
+%% with the delay field) until charged, so only one is admitted.
+spend_concurrent_requests_held(Config) ->
+    with_spend_pricing(fun() ->
+        UpId = stub_upstream(Config, ~"spend-conc"),
+        {ok, #{id := KeyId, token := Token}} =
+            sekisho_keys:issue(~"team-spend", UpId, infinity, #{cost_limit_micros => 30_000}),
+        Msg = (spend_msg())#{~"model" => ~"slow-claude"},
+        Self = self(),
+        [
+            spawn(fun() -> Self ! {done, post("/anthropic/v1/messages", Token, Msg)} end)
+         || _ <- lists:seq(1, 10)
+        ],
+        Codes = [
+            receive
+                {done, {C, _}} -> C
+            after 15000 -> timeout
+            end
+         || _ <- lists:seq(1, 10)
+        ],
+        ?assertEqual([200], [C || C <- Codes, C =:= 200]),
+        ?assertEqual(9, length([C || C <- Codes, C =:= 429])),
+        ?assertEqual(1, length(ledger_rows(KeyId))),
+        ?assertEqual(0, reservations(KeyId))
+    end).
+
+spend_reservation_released(Config) ->
+    with_spend_pricing(fun() ->
+        UpId = stub_upstream(Config, ~"spend-release"),
+        {ok, #{id := KeyId, token := Token}} =
+            sekisho_keys:issue(~"team-spend", UpId, infinity, #{cost_limit_micros => 1_000_000}),
+        [
+            ?assertMatch({200, _}, post("/anthropic/v1/messages", Token, spend_msg()))
+         || _ <- [1, 2, 3]
+        ],
+        ?assertEqual(0, reservations(KeyId)),
+        {ok, #{spent_cost_micros := 54_000}} = sekisho_upstreams_get_key(KeyId)
+    end).
+
+spend_streaming_charged(Config) ->
+    with_spend_pricing(fun() ->
+        UpId = stub_upstream(Config, ~"spend-stream"),
+        {ok, #{id := KeyId, token := Token}} =
+            sekisho_keys:issue(~"team-spend", UpId, infinity, #{cost_limit_micros => 30_000}),
+        Msg = (spend_msg())#{~"stream" => true},
+        {200, _CT, _} = post_stream("/anthropic/v1/messages", Token, Msg),
+        ?assertEqual(0, reservations(KeyId)),
+        {ok, #{spent_cost_micros := 18_000}} = sekisho_upstreams_get_key(KeyId),
+        {Code, _CT2, Body} = post_stream("/anthropic/v1/messages", Token, Msg),
+        ?assertEqual({429, ~"key"}, {Code, maps:get(~"limit", json:decode(Body))})
+    end).
+
+%% n = 3 triples the output part of the worst case: 3 x 10 output tokens plus
+%% the input pushes it past a limit one choice would fit in.
+spend_n_multiplies_worst_case(Config) ->
+    with_spend_pricing(fun() ->
+        {ok, UpId} = sekisho_upstreams:create(#{
+            name => ~"spend-n",
+            format => ~"openai",
+            base_url => ?config(stub_base, Config),
+            auth_mode => ~"api_key",
+            credential => ~"sk-stub"
+        }),
+        {ok, #{token := Token}} =
+            sekisho_keys:issue(~"team-spend", UpId, infinity, #{cost_limit_micros => 35_000}),
+        One = spend_msg(),
+        ?assertMatch({429, _}, post("/openai/v1/chat/completions", Token, One#{~"n" => 3})),
+        ?assertMatch({200, _}, post("/openai/v1/chat/completions", Token, One))
+    end).
+
+spend_server_tools_refused(Config) ->
+    with_spend_pricing(fun() ->
+        UpId = stub_upstream(Config, ~"spend-tools"),
+        {ok, #{id := KeyId, token := Token}} =
+            sekisho_keys:issue(~"team-spend", UpId, infinity, #{cost_limit_micros => 1_000_000}),
+        Search = #{~"type" => ~"web_search_20250305", ~"name" => ~"web_search"},
+        Custom = #{~"name" => ~"lookup", ~"input_schema" => #{~"type" => ~"object"}},
+        Refused = [
+            (spend_msg())#{~"tools" => [Custom, Search]},
+            (spend_msg())#{~"tools" => ~"web_search"},
+            (spend_msg())#{~"mcp_servers" => []},
+            (spend_msg())#{~"container" => ~"c1"},
+            (spend_msg())#{~"max_tokens" => 64000.0}
+        ],
+        [?assertMatch({400, _}, post("/anthropic/v1/messages", Token, M)) || M <- Refused],
+        ?assertEqual([], ledger_rows(KeyId)),
+        ?assertMatch(
+            {200, _}, post("/anthropic/v1/messages", Token, (spend_msg())#{~"tools" => [Custom]})
+        )
+    end).
+
+spend_default_price_not_enough(Config) ->
+    Prev = application:get_env(sekisho, pricing),
+    application:set_env(sekisho, pricing, #{
+        default => #{input => 0, output => 0, cache_creation => 0, cache_read => 0}
+    }),
+    try
+        UpId = stub_upstream(Config, ~"spend-default"),
+        {ok, #{token := Token}} =
+            sekisho_keys:issue(~"team-spend", UpId, infinity, #{cost_limit_micros => 1_000_000}),
+        {Code, Body} = post("/anthropic/v1/messages", Token, spend_msg()),
+        ?assertEqual({400, #{~"error" => ~"model not priced"}}, {Code, json:decode(Body)})
+    after
+        case Prev of
+            {ok, V} -> application:set_env(sekisho, pricing, V);
+            undefined -> application:unset_env(sekisho, pricing)
+        end
+    end.
+
+spend_invalid_global_fails_closed(Config) ->
+    with_spend_pricing(fun() ->
+        UpId = stub_upstream(Config, ~"spend-bad-global"),
+        {ok, #{token := Token}} = sekisho_keys:issue(~"team-spend", UpId, infinity),
+        [
+            begin
+                application:set_env(sekisho, spend_limit_micros, Bad),
+                try
+                    {Code, Body} = post("/anthropic/v1/messages", Token, spend_msg()),
+                    ?assertEqual({429, ~"global"}, {Code, maps:get(~"limit", json:decode(Body))})
+                after
+                    application:unset_env(sekisho, spend_limit_micros)
+                end
+            end
+         || Bad <- ["15000000", 1.5e7, -1]
+        ]
+    end).
+
+%% Spend that cannot be read is never room to spend.
+spend_check_failure_refuses(Config) ->
+    with_spend_pricing(fun() ->
+        UpId = stub_upstream(Config, ~"spend-db-down"),
+        {ok, #{id := KeyId, token := Token}} =
+            sekisho_keys:issue(~"team-spend", UpId, infinity, #{cost_limit_micros => 1_000_000}),
+        {ok, _} = sekisho_repo:query(
+            ~"ALTER TABLE sekisho_spend_reservations RENAME TO sekisho_spend_reservations_away", []
+        ),
+        try
+            {Code, Body} = post("/anthropic/v1/messages", Token, spend_msg()),
+            ?assertEqual(
+                {503, #{~"error" => ~"spend check unavailable"}}, {Code, json:decode(Body)}
+            ),
+            ?assertEqual([], ledger_rows(KeyId))
+        after
+            {ok, _} = sekisho_repo:query(
+                ~"ALTER TABLE sekisho_spend_reservations_away RENAME TO sekisho_spend_reservations",
+                []
+            )
+        end
+    end).
+
+%% A reservation nobody renewed (its node died) is charged at its worst case
+%% when it expires, not freed.
+spend_expired_reservation_charged(Config) ->
+    with_spend_pricing(fun() ->
+        UpId = stub_upstream(Config, ~"spend-expired"),
+        {ok, #{id := KeyId, token := Token}} =
+            sekisho_keys:issue(~"team-spend", UpId, infinity, #{cost_limit_micros => 50_000}),
+        {ok, _} = sekisho_repo:query(
+            ~"INSERT INTO sekisho_spend_reservations (id, virtual_key_id, run_id, model, amount_micros, expires_at, inserted_at) VALUES ('orphan', $1, NULL, 'claude', 25000, now() - interval '1 second', now())",
+            [KeyId]
+        ),
+        ?assertMatch({200, _}, post("/anthropic/v1/messages", Token, spend_msg())),
+        ?assertEqual(0, reservations(KeyId)),
+        {ok, #{spent_cost_micros := 43_000}} = sekisho_upstreams_get_key(KeyId),
+        ?assertMatch([_, _], ledger_rows(KeyId)),
+        ?assertMatch({429, _}, post("/anthropic/v1/messages", Token, spend_msg()))
+    end).
+
+spend_unknown_field_refused(Config) ->
+    with_spend_pricing(fun() ->
+        {ok, UpId} = sekisho_upstreams:create(#{
+            name => ~"spend-fields",
+            format => ~"openai",
+            base_url => ?config(stub_base, Config),
+            auth_mode => ~"api_key",
+            credential => ~"sk-stub"
+        }),
+        {ok, #{id := KeyId, token := Token}} =
+            sekisho_keys:issue(~"team-spend", UpId, infinity, #{cost_limit_micros => 1_000_000}),
+        Msg = #{~"model" => ~"m", ~"messages" => [], ~"max_completion_tokens" => 10},
+        Refused = [
+            Msg#{~"service_tier" => ~"priority"},
+            Msg#{~"modalities" => [~"text", ~"audio"]},
+            Msg#{~"web_search_options" => #{}},
+            Msg#{~"tools" => [#{~"google_search" => #{}}]}
+        ],
+        [?assertMatch({400, _}, post("/openai/v1/chat/completions", Token, M)) || M <- Refused],
+        ?assertEqual([], ledger_rows(KeyId)),
+        Fn = #{~"type" => ~"function", ~"function" => #{~"name" => ~"f"}},
+        ?assertMatch({200, _}, post("/openai/v1/chat/completions", Token, Msg#{~"tools" => [Fn]}))
+    end).
+
+%% A 504 may come after the provider accepted and billed the request: it is
+%% charged its estimate and not retried.
+spend_gateway_timeout_charged(Config) ->
+    with_spend_pricing(fun() ->
+        UpId = stub_upstream(Config, ~"spend-504"),
+        {ok, #{id := KeyId, token := Token}} =
+            sekisho_keys:issue(~"team-spend", UpId, infinity, #{cost_limit_micros => 1_000_000}),
+        Msg = (spend_msg())#{~"model" => ~"timeout-claude"},
+        ?assertMatch({504, _}, post("/anthropic/v1/messages", Token, Msg)),
+        [#{cost_micros := Cost}] = ledger_rows(KeyId),
+        ?assert(Cost > 0),
+        ?assertEqual(0, reservations(KeyId))
+    end).
+
+%% A 2xx whose usage cannot be read may have cost anything up to the hold, so
+%% it is charged the hold (100 + 10 tokens: 110_000), not the size-based
+%% estimate (about 24_000).
+spend_unknown_usage_charged_held(Config) ->
+    with_spend_pricing(fun() ->
+        UpId = stub_upstream(Config, ~"spend-unknown"),
+        {ok, #{id := KeyId, token := Token}} =
+            sekisho_keys:issue(~"team-spend", UpId, infinity, #{cost_limit_micros => 1_000_000}),
+        Msg = (spend_msg())#{~"model" => ~"garbage-claude"},
+        ?assertMatch({200, _}, post("/anthropic/v1/messages", Token, Msg)),
+        ?assertMatch([#{cost_micros := 110_000}], ledger_rows(KeyId)),
+        {ok, #{spent_cost_micros := 110_000}} = sekisho_upstreams_get_key(KeyId)
+    end).
 
 revoke_endpoint_disables_key(Config) ->
     Base = ?config(stub_base, Config),
@@ -1543,6 +1915,55 @@ post(Path, Token, BodyMap, Extra) ->
     {ok, {{_, Code, _}, _H, Resp}} =
         httpc:request(post, {Url, Headers, "application/json", Body}, [], [{body_format, binary}]),
     {Code, Resp}.
+
+spend_msg() ->
+    #{~"model" => ~"claude", ~"messages" => [], ~"max_tokens" => 10}.
+
+with_spend_pricing(Fun) ->
+    Prev = application:get_env(sekisho, pricing),
+    Rate = 1_000_000_000,
+    %% A 12-token context window keeps each worst case at 22_000 (12 input and
+    %% 10 output tokens at 1_000 micros each); a request is charged 18_000.
+    Rates = #{
+        input => Rate,
+        output => Rate,
+        cache_creation => Rate,
+        cache_read => Rate,
+        context_tokens => 12
+    },
+    application:set_env(sekisho, pricing, #{
+        ~"claude" => Rates,
+        ~"slow-claude" => Rates,
+        ~"timeout-claude" => Rates,
+        ~"garbage-claude" => Rates#{context_tokens => 100},
+        ~"m" => Rates
+    }),
+    try
+        Fun()
+    after
+        case Prev of
+            {ok, V} -> application:set_env(sekisho, pricing, V);
+            undefined -> application:unset_env(sekisho, pricing)
+        end
+    end.
+
+audit_rows(Event, KeyId) ->
+    Q0 = kura_query:from(sekisho_audit_schema),
+    Q1 = kura_query:where(kura_query:where(Q0, {event, '=', Event}), {virtual_key_id, '=', KeyId}),
+    {ok, Rows} = sekisho_repo:all(Q1),
+    [R#{detail => decode_detail(maps:get(detail, R, #{}))} || R <- Rows].
+
+reservations(KeyId) ->
+    {ok, [Row]} = sekisho_repo:query(
+        ~"SELECT COUNT(*)::bigint AS n FROM sekisho_spend_reservations WHERE virtual_key_id = $1", [
+            KeyId
+        ]
+    ),
+    [N] = maps:values(Row),
+    N.
+
+decode_detail(D) when is_binary(D) -> json:decode(D);
+decode_detail(D) -> D.
 
 stub_upstream(Config, Name) ->
     {ok, UpId} = sekisho_upstreams:create(#{

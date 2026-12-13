@@ -75,9 +75,11 @@ for the architecture and threat model. SSE streaming passthrough (with usage
 accounting), an OpenAI embeddings lane (`POST /openai/v1/embeddings`), an admin
 read API, key revocation/expiry, config-driven cost-in-currency, bounded upstream
 retries (429/5xx, see [ADR 0009](docs/adr/0009-upstream-retries.md)), and per-key
-RPM/TPM rate limiting (see [ADR 0010](docs/adr/0010-rate-limiting.md)) have all
-shipped. Anthropic prompt-cache tokens are accounted in the ledger, budget, and
-cost (see [ADR 0005](docs/adr/0005-prompt-cache-token-accounting.md),
+RPM/TPM rate limiting (see [ADR 0010](docs/adr/0010-rate-limiting.md)), run IDs
+on every request (see [ADR 0014](docs/adr/0014-run-ids.md)) and spend limits in
+currency per key, per UTC day, per run and in total, held against requests in
+flight (see [ADR 0015](docs/adr/0015-spend-limits.md)) have all shipped.
+Anthropic prompt-cache tokens are accounted in the ledger, budget, and cost (see [ADR 0005](docs/adr/0005-prompt-cache-token-accounting.md),
 [ADR 0008](docs/adr/0008-cost-in-currency.md)). The audit log is a tamper-evident
 hash chain with a verify endpoint, and no request/response body is ever persisted
 (see [ADR 0011](docs/adr/0011-tamper-evident-audit.md)). Non-2xx upstream bodies
