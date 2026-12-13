@@ -10,6 +10,10 @@ start_link() ->
 init([]) ->
     Children = [
         #{
+            id => sekisho_http,
+            start => {sekisho_http, start_link, []}
+        },
+        #{
             id => sekisho_token_cache,
             start => {sekisho_token_cache, start_link, []}
         },

@@ -32,3 +32,4 @@ a merged ADR - supersede it.
 | [0012](0012-chat-lanes-plain-cowboy-handler.md) | Chat lanes served by a plain Cowboy handler |
 | [0013](0013-db-tls-and-credential-binding.md) | Postgres over TLS with SCRAM, credentials bound to their upstream |
 | [0014](0014-run-ids.md) | Run IDs on every request |
+| [0016](0016-outbound-proxy.md) | Outbound calls through an HTTP proxy |

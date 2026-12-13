@@ -345,7 +345,7 @@ estimate(embeddings, _Body, Encoded) ->
 %% usage is accounted only on the final 200. Streaming is never retried (a partial
 %% stream may already have reached the client).
 request_with_retries(Request, HttpOpts, Attempt) ->
-    Result = httpc:request(post, Request, HttpOpts, [{body_format, binary}]),
+    Result = sekisho_http:request(Request, HttpOpts, [{body_format, binary}]),
     case {retryable(Result), Attempt >= max_attempts()} of
         {true, false} ->
             backoff(Attempt),
@@ -397,7 +397,7 @@ stream(Code, Headers, Spec, Req0) ->
     HttpOpts = [{timeout, ?TIMEOUT}, {ssl, sekisho_http:ssl_opts()}],
     AsyncOpts = [{sync, false}, {stream, self}, {body_format, binary}],
     _ = process_flag(trap_exit, true),
-    case httpc:request(post, Request, HttpOpts, AsyncOpts) of
+    case sekisho_http:request(Request, HttpOpts, AsyncOpts) of
         {ok, ReqId} ->
             Estimate = estimate(chat, Body, Encoded),
             Guard = guard(ReqId, Key, Model, Estimate),
@@ -426,7 +426,7 @@ await_first(ReqId, Code, Headers, Req0, Spec) ->
         {'EXIT', _, Why} ->
             disconnected(ReqId, Spec, sse_new(), Why)
     after ?TIMEOUT ->
-        _ = httpc:cancel_request(ReqId),
+        ok = sekisho_http:cancel_request(ReqId),
         release(Spec),
         error_reply(Req0, 504, ~"upstream timeout")
     end.
@@ -451,7 +451,7 @@ relay(ReqId, Req, #{format := Format} = Spec, Sse) ->
         {'EXIT', _, Why} ->
             disconnected(ReqId, Spec, Sse, Why)
     after ?TIMEOUT ->
-        _ = httpc:cancel_request(ReqId),
+        ok = sekisho_http:cancel_request(ReqId),
         settle(Spec, Sse),
         ok = cowboy_req:stream_body(<<>>, fin, Req),
         Req
@@ -461,7 +461,7 @@ relay(ReqId, Req, #{format := Format} = Spec, Sse) ->
 %% the request may have cost, and end the process.
 -spec disconnected(reference(), map(), sse(), term()) -> no_return().
 disconnected(ReqId, Spec, Sse, Why) ->
-    _ = httpc:cancel_request(ReqId),
+    ok = sekisho_http:cancel_request(ReqId),
     settle(Spec, Sse),
     exit(Why).
 
@@ -482,7 +482,7 @@ guard(ReqId, Key, Model, Estimate) ->
             {Owner, release} ->
                 ok;
             {'DOWN', Ref, process, Owner, _} ->
-                _ = httpc:cancel_request(ReqId),
+                ok = sekisho_http:cancel_request(ReqId),
                 account(Key, Model, Estimate)
         end
     end).
