@@ -10,7 +10,7 @@ counters are 0 for providers that do not report them. The budget is charged the
 sum of all four - cached tokens are billed tokens.
 """.
 
--export([record/3]).
+-export([record/3, with_run_id/2]).
 
 -export_type([usage/0]).
 
@@ -25,11 +25,11 @@ sum of all four - cached tokens are billed tokens.
 
 -doc "Record a usage map against a verified key + its upstream.".
 -spec record(map(), binary(), usage()) -> ok | {error, term()}.
-record(#{id := KeyId, team := Team, upstream_id := UpstreamId} = Key, Model, Usage) ->
+record(#{id := KeyId, team := Team} = Key, Model, Usage) ->
     #{input := In, output := Out, cache_creation := Cc, cache_read := Cr} = Usage,
     CostMicros = sekisho_pricing:cost_micros(Model, Usage),
     Result = sekisho_repo:transaction(fun() ->
-        {ok, _} = insert_usage(KeyId, Team, UpstreamId, Model, Usage, CostMicros),
+        {ok, _} = insert_usage(Key, Model, Usage, CostMicros),
         {ok, _} = bump_spent(Key, In + Out + Cc + Cr),
         ok
     end),
@@ -43,22 +43,24 @@ record(#{id := KeyId, team := Team, upstream_id := UpstreamId} = Key, Model, Usa
                 virtual_key_id => KeyId,
                 team => Team,
                 model => Model,
-                detail => #{
+                detail => with_run_id(Key, #{
                     input_tokens => In,
                     output_tokens => Out,
                     cache_creation_tokens => Cc,
                     cache_read_tokens => Cr,
                     cost_micros => CostMicros
-                }
+                })
             }),
             ok;
         Other ->
             Other
     end.
 
-insert_usage(KeyId, Team, UpstreamId, Model, Usage, CostMicros) ->
+insert_usage(
+    #{id := KeyId, team := Team, upstream_id := UpstreamId} = Key, Model, Usage, CostMicros
+) ->
     #{input := In, output := Out, cache_creation := Cc, cache_read := Cr} = Usage,
-    Changes = #{
+    Changes = with_run_id(Key, #{
         id => binary:encode_hex(crypto:strong_rand_bytes(16), lowercase),
         virtual_key_id => KeyId,
         team => Team,
@@ -70,7 +72,7 @@ insert_usage(KeyId, Team, UpstreamId, Model, Usage, CostMicros) ->
         cache_read_tokens => Cr,
         cost_micros => CostMicros,
         inserted_at => calendar:universal_time()
-    },
+    }),
     CS = kura_changeset:cast(?USAGE, #{}, Changes, [
         id,
         virtual_key_id,
@@ -82,9 +84,15 @@ insert_usage(KeyId, Team, UpstreamId, Model, Usage, CostMicros) ->
         cache_creation_tokens,
         cache_read_tokens,
         cost_micros,
+        run_id,
         inserted_at
     ]),
     sekisho_repo:insert(CS).
+
+-doc "Add the key's run ID (ADR 0014) to `Map`, if the request named one.".
+-spec with_run_id(map(), map()) -> map().
+with_run_id(#{run_id := RunId}, Map) when is_binary(RunId) -> Map#{run_id => RunId};
+with_run_id(_Key, Map) -> Map.
 
 %% Atomic increment: a read-modify-write would lose updates under concurrent
 %% requests on the same key, making the budget gate unreliable.

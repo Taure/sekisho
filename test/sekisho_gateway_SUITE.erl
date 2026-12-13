@@ -49,6 +49,10 @@
     undecodable_response_estimated/1,
     invalid_n_rejected/1,
     stream_not_boolean_rejected/1,
+    run_id_recorded/1,
+    run_id_recorded_streaming/1,
+    run_id_required/1,
+    invalid_run_id_rejected/1,
     vertex_model_in_path/1,
     steering_models_refused/1,
     body_model_names_accepted/1
@@ -110,6 +114,10 @@ all() ->
         undecodable_response_estimated,
         invalid_n_rejected,
         stream_not_boolean_rejected,
+        run_id_recorded,
+        run_id_recorded_streaming,
+        run_id_required,
+        invalid_run_id_rejected,
         vertex_model_in_path,
         steering_models_refused,
         body_model_names_accepted
@@ -446,6 +454,78 @@ read_api_lists_audit(Config) ->
     #{~"data" := [Row | _]} = json:decode(Resp),
     ?assertEqual(~"request", maps:get(~"event", Row)),
     ?assertEqual(~"team-audit", maps:get(~"team", Row)).
+
+run_id_recorded(Config) ->
+    os:putenv("SEKISHO_ADMIN_TOKEN", "admin-secret"),
+    UpId = stub_upstream(Config, ~"run-id-rec"),
+    {ok, #{id := KeyId, token := Token}} = sekisho_keys:issue(~"team-run", UpId, infinity),
+    Msg = #{~"model" => ~"claude", ~"messages" => []},
+    {200, _} = post("/anthropic/v1/messages", Token, Msg, [
+        {"x-sekisho-run-id", "run-2026-12-13:a.1"}
+    ]),
+    {200, _} = post("/anthropic/v1/messages", Token, Msg),
+    Runs = [maps:get(run_id, R, undefined) || R <- ledger_rows(KeyId)],
+    ?assertEqual(2, length(Runs)),
+    ?assertEqual([~"run-2026-12-13:a.1"], [R || R <- Runs, is_binary(R)]),
+    {200, U} = admin_get("/admin/usage?run_id=run-2026-12-13:a.1", ~"admin-secret"),
+    #{~"data" := [Row]} = json:decode(U),
+    ?assertEqual(KeyId, maps:get(~"virtual_key_id", Row)),
+    {200, A} = admin_get("/admin/audit?event=request&team=team-run", ~"admin-secret"),
+    #{~"data" := Audit} = json:decode(A),
+    Details = [maps:get(~"detail", E) || E <- Audit],
+    ?assertEqual(1, length([D || #{~"run_id" := ~"run-2026-12-13:a.1"} = D <- Details])),
+    ?assertEqual(1, length([D || D <- Details, not is_map_key(~"run_id", D)])).
+
+run_id_recorded_streaming(Config) ->
+    UpId = stub_upstream(Config, ~"run-id-stream"),
+    {ok, #{id := KeyId, token := Token}} = sekisho_keys:issue(~"team-run-s", UpId, infinity),
+    {Code, _CT, Resp} = post_stream(
+        "/anthropic/v1/messages",
+        Token,
+        #{~"model" => ~"claude", ~"messages" => [], ~"stream" => true},
+        [{"x-sekisho-run-id", "stream-run"}]
+    ),
+    ?assertEqual(200, Code),
+    ?assertNotEqual(nomatch, binary:match(Resp, ~"message_stop")),
+    ?assertMatch([#{run_id := ~"stream-run", input_tokens := 11}], ledger_rows(KeyId)).
+
+run_id_required(Config) ->
+    os:putenv("SEKISHO_ADMIN_TOKEN", "admin-secret"),
+    UpId = stub_upstream(Config, ~"run-id-req"),
+    {C0, _} = admin_post("/admin/keys", ~"admin-secret", #{
+        team => ~"t-req", upstream_id => UpId, require_run_id => ~"yes"
+    }),
+    ?assertEqual(400, C0),
+    {201, R} = admin_post("/admin/keys", ~"admin-secret", #{
+        team => ~"t-req", upstream_id => UpId, require_run_id => true
+    }),
+    #{~"id" := KeyId, ~"token" := Token} = json:decode(R),
+    Msg = #{~"model" => ~"claude", ~"messages" => []},
+    {C1, B1} = post("/anthropic/v1/messages", Token, Msg),
+    ?assertEqual(400, C1),
+    ?assertEqual(#{~"error" => ~"run id required"}, json:decode(B1)),
+    ?assertEqual([], ledger_rows(KeyId)),
+    {C2, _} = post("/anthropic/v1/messages", Token, Msg, [{"x-sekisho-run-id", "r1"}]),
+    ?assertEqual(200, C2),
+    ?assertMatch([#{run_id := ~"r1"}], ledger_rows(KeyId)).
+
+invalid_run_id_rejected(Config) ->
+    UpId = stub_upstream(Config, ~"run-id-bad"),
+    {ok, #{id := KeyId, token := Token}} = sekisho_keys:issue(~"team-bad-run", UpId, infinity),
+    Msg = #{~"model" => ~"claude", ~"messages" => []},
+    Bad = ["a b", "a/b", "a%2Fb", "x?y", lists:duplicate(129, $r)],
+    [
+        ?assertMatch(
+            {400, _}, post("/anthropic/v1/messages", Token, Msg, [{"x-sekisho-run-id", B}])
+        )
+     || B <- Bad
+    ],
+    ?assertEqual([], ledger_rows(KeyId)),
+    %% an unauthenticated caller learns nothing about run ids
+    ?assertMatch(
+        {401, _},
+        post("/anthropic/v1/messages", ~"sk-sekisho-x-y", Msg, [{"x-sekisho-run-id", "a b"}])
+    ).
 
 revoke_endpoint_disables_key(Config) ->
     Base = ?config(stub_base, Config),
@@ -1313,9 +1393,12 @@ admin_get(Path, Token) ->
     {Code, Resp}.
 
 post_stream(Path, Token, BodyMap) ->
+    post_stream(Path, Token, BodyMap, []).
+
+post_stream(Path, Token, BodyMap, Extra) ->
     Url = "http://127.0.0.1:8080" ++ Path,
     Body = iolist_to_binary(json:encode(BodyMap)),
-    Headers = [{"x-api-key", binary_to_list(Token)}],
+    Headers = [{"x-api-key", binary_to_list(Token)} | Extra],
     {ok, {{_, Code, _}, RespHeaders, Resp}} =
         httpc:request(post, {Url, Headers, "application/json", Body}, [], [{body_format, binary}]),
     CT = list_to_binary(proplists:get_value("content-type", RespHeaders, "")),
@@ -1330,12 +1413,25 @@ admin_post(Path, Token, BodyMap) ->
     {Code, Resp}.
 
 post(Path, Token, BodyMap) ->
+    post(Path, Token, BodyMap, []).
+
+post(Path, Token, BodyMap, Extra) ->
     Url = "http://127.0.0.1:8080" ++ Path,
     Body = iolist_to_binary(json:encode(BodyMap)),
-    Headers = [{"x-api-key", binary_to_list(Token)}],
+    Headers = [{"x-api-key", binary_to_list(Token)} | Extra],
     {ok, {{_, Code, _}, _H, Resp}} =
         httpc:request(post, {Url, Headers, "application/json", Body}, [], [{body_format, binary}]),
     {Code, Resp}.
+
+stub_upstream(Config, Name) ->
+    {ok, UpId} = sekisho_upstreams:create(#{
+        name => Name,
+        format => ~"anthropic",
+        base_url => ?config(stub_base, Config),
+        auth_mode => ~"api_key",
+        credential => ~"sk-stub"
+    }),
+    UpId.
 
 ledger_rows(KeyId) ->
     Q0 = kura_query:from(sekisho_usage_schema),

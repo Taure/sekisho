@@ -26,6 +26,8 @@ fields() ->
         %% per-minute request / token caps; null = unlimited
         #kura_field{name = rpm_limit, type = integer, nullable = true},
         #kura_field{name = tpm_limit, type = integer, nullable = true},
+        %% refuse requests without `x-sekisho-run-id`
+        #kura_field{name = require_run_id, type = boolean, nullable = false, default = false},
         #kura_field{name = inserted_at, type = utc_datetime, nullable = false},
         #kura_field{name = updated_at, type = utc_datetime, nullable = false}
     ].
