@@ -24,6 +24,8 @@ docker run -p 8080:8080 \
 | `SEKISHO_DB_CA_FILE` | yes | PEM file of the CA that signed the Postgres server certificate. |
 | `SEKISHO_ADMIN_TOKEN` | yes | bearer token guarding `/admin/*`. |
 | `PORT` | no | listener port (default 8080). |
+| `RELEASE_COOKIE` | no | Erlang distribution cookie. Distribution and epmd listen on loopback only. Unset, the node picks a random cookie at start; set it (from a secret, at least 32 characters of `[0-9A-Za-z_]`) to use `bin/sekisho eval` in the container. Every container in the pod shares its loopback and so can reach distribution: run no untrusted sidecar, and do not share the node's `/tmp` with another container. |
+| `RELX_OUT_FILE_PATH` | no | where the start script writes the rendered `vm.args` (it holds the cookie) and the node its crash dumps; default `/tmp/sekisho`, created mode 700. Must be writable; the image runs with a read-only root filesystem otherwise. |
 | `HTTPS_PROXY`, `NO_PROXY` | no | send upstream calls through an HTTP proxy, `http://host:port` without credentials. `NO_PROXY` takes host names, `.domain` and IP addresses; CIDR ranges and `*` are refused. A malformed value refuses to boot. Through a proxy, upstreams must be host names. `HTTP_PROXY` is not read ([ADR 0016](docs/adr/0016-outbound-proxy.md)). |
 
 The schema is created at boot (`kura_migrator:migrate/1`). Check `GET /health`.
@@ -107,10 +109,32 @@ tokens) in the release config; unpriced models record at cost 0 and are logged
 {sekisho, [
   {pricing, #{
     ~"claude-sonnet-5-5" => #{input => 2000000, output => 10000000,
-                              cache_creation => 2500000, cache_read => 100000}
+                              cache_creation => 2500000, cache_read => 100000,
+                              context_tokens => 200000}
   }}
 ]}
 ```
+
+To cap everything the gateway spends, set `{sekisho, [{spend_limit_micros, N}]}`
+in the same currency micros. Per-key limits are set when a key is issued (below).
+Whenever a spend limit applies, a model without its own price entry is refused
+(a `default` entry is not enough, and the entry needs all four rates and
+`context_tokens`, the model's context window: each request holds its whole
+window at the input rate plus its output cap until it is charged), and so
+are output caps that are not positive integers, request fields the gateway
+cannot price (such as `service_tier`, `modalities`, `prediction`) and
+provider-side tools (web search, MCP servers, code execution). A global value
+that is not a non-negative integer counts as 0 and is logged at boot. See
+[ADR 0015](docs/adr/0015-spend-limits.md).
+
+Price a model with tiered rates at its highest tier, and give `context_tokens`
+as the model's full window.
+
+The migration that adds the limits builds an index on the usage ledger without
+`CONCURRENTLY`, which blocks ledger writes while it builds. On a large ledger,
+deploy it in a quiet window. Stop nodes running the previous version before the
+new one starts (a recreate rollout): they do not update the spend counter the
+limits read.
 
 ## Configure providers + keys
 
@@ -132,7 +156,9 @@ curl -sX POST "$BASE/admin/upstreams" -H "authorization: Bearer $ADMIN" \
   -d '{"name":"embeddings","format":"openai","base_url":"https://api.openai.com/v1","auth_mode":"api_key","credential":"sk-..."}'
 
 # Mint a virtual key for a team/consumer (the token is returned once).
-# Optional: "require_run_id" (true refuses requests without x-sekisho-run-id, ADR 0014);
+# Optional: "cost_limit_micros", "daily_cost_limit_micros" (UTC day) and
+# "run_cost_limit_micros" (per x-sekisho-run-id) cap spend in currency micros (ADR 0015);
+# "require_run_id" (true refuses requests without x-sekisho-run-id, ADR 0014);
 # "expires_at" (ISO-8601 UTC) hard expiry; "rpm_limit"/"tpm_limit"
 # per-minute request/token caps (omit for unlimited).
 curl -sX POST "$BASE/admin/keys" -H "authorization: Bearer $ADMIN" \

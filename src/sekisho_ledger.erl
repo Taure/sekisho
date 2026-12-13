@@ -10,7 +10,9 @@ counters are 0 for providers that do not report them. The budget is charged the
 sum of all four - cached tokens are billed tokens.
 """.
 
--export([record/3, with_run_id/2]).
+-export([audit/1, record/3, with_run_id/2]).
+
+-include_lib("kernel/include/logger.hrl").
 
 -export_type([usage/0]).
 
@@ -18,7 +20,9 @@ sum of all four - cached tokens are billed tokens.
     input := non_neg_integer(),
     output := non_neg_integer(),
     cache_creation := non_neg_integer(),
-    cache_read := non_neg_integer()
+    cache_read := non_neg_integer(),
+    %% True when the provider did not report it (ADR 0015).
+    estimated => boolean()
 }.
 
 -define(USAGE, sekisho_usage_schema).
@@ -27,18 +31,19 @@ sum of all four - cached tokens are billed tokens.
 -spec record(map(), binary(), usage()) -> ok | {error, term()}.
 record(#{id := KeyId, team := Team} = Key, Model, Usage) ->
     #{input := In, output := Out, cache_creation := Cc, cache_read := Cr} = Usage,
-    CostMicros = sekisho_pricing:cost_micros(Model, Usage),
+    Priced = sekisho_pricing:cost_micros(Model, Usage),
     Result = sekisho_repo:transaction(fun() ->
-        {ok, _} = insert_usage(Key, Model, Usage, CostMicros),
-        {ok, _} = bump_spent(Key, In + Out + Cc + Cr),
-        ok
+        Cost = charge(drop_reservation(Key), Key, Usage, Priced),
+        {ok, _} = insert_usage(Key, Model, Usage, Cost),
+        {ok, _} = bump_spent(Key, In + Out + Cc + Cr, Cost),
+        {charged, Cost}
     end),
     %% Audit is written after the accounting commits (and through the serialised
     %% chain writer, which uses its own connection), so an audit entry only ever
     %% records committed usage - and the hash chain stays a single total order.
     case Result of
-        ok ->
-            _ = sekisho_audit:write(#{
+        {charged, CostMicros} ->
+            ok = audit(#{
                 event => ~"request",
                 virtual_key_id => KeyId,
                 team => Team,
@@ -96,8 +101,57 @@ with_run_id(_Key, Map) -> Map.
 
 %% Atomic increment: a read-modify-write would lose updates under concurrent
 %% requests on the same key, making the budget gate unreliable.
-bump_spent(#{id := KeyId}, Add) ->
+bump_spent(#{id := KeyId}, Tokens, CostMicros) ->
     sekisho_repo:query(
-        ~"UPDATE sekisho_virtual_keys SET spent_tokens = spent_tokens + $1, updated_at = now() WHERE id = $2",
-        [Add, KeyId]
+        ~"UPDATE sekisho_virtual_keys SET spent_tokens = spent_tokens + $1, spent_cost_micros = spent_cost_micros + $2, updated_at = now() WHERE id = $3",
+        [Tokens, CostMicros, KeyId]
     ).
+
+%% The request's spend reservation (ADR 0015) ends with its charge, in the same
+%% transaction, so the amount is never counted twice or not at all.
+drop_reservation(#{spend_reservation := Id}) ->
+    case
+        sekisho_repo:query(
+            ~"DELETE FROM sekisho_spend_reservations WHERE id = $1 RETURNING id", [Id]
+        )
+    of
+        {ok, [_]} -> dropped;
+        {ok, []} -> expired
+    end;
+drop_reservation(_Key) ->
+    none.
+
+%% A request charged an estimate (its usage unknown) pays at least what it
+%% held, the bound on what the provider can bill. A reservation that expired
+%% first was charged that hold already, so only the rest is charged now.
+charge(none, _Key, _Usage, Priced) ->
+    Priced;
+charge(dropped, Key, Usage, Priced) ->
+    floored(Key, Usage, Priced);
+charge(expired, Key, Usage, Priced) ->
+    max(0, floored(Key, Usage, Priced) - maps:get(spend_held_micros, Key, 0)).
+
+floored(Key, #{estimated := true}, Priced) -> max(Priced, maps:get(spend_held_micros, Key, 0));
+floored(_Key, _Usage, Priced) -> Priced.
+
+-doc """
+Write an audit entry for a charge that has committed. A failure is logged, not
+raised: the charge stands either way.
+""".
+-spec audit(map()) -> ok.
+audit(#{event := Event, virtual_key_id := KeyId} = Entry) ->
+    try sekisho_audit:write(Entry) of
+        {error, _} -> audit_failed(Event, KeyId, error);
+        _ -> ok
+    catch
+        Class:_ -> audit_failed(Event, KeyId, Class)
+    end.
+
+audit_failed(Event, KeyId, Class) ->
+    ?LOG_ERROR(#{
+        event => audit_write_failed,
+        audit_event => Event,
+        virtual_key_id => KeyId,
+        class => Class
+    }),
+    ok.

@@ -147,14 +147,32 @@ stream_usage_anthropic_cached_test() ->
     Body =
         ~"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":11,\"cache_creation_input_tokens\":30,\"cache_read_input_tokens\":120,\"output_tokens\":1}}}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":7}}\n\n",
     ?assertEqual(
-        #{input => 11, output => 7, cache_creation => 30, cache_read => 120},
+        #{input => 11, output => 7, cache_creation => 30, cache_read => 120, estimated => false},
         charged(~"anthropic", #{~"max_tokens" => 100}, Body)
     ).
 
+%% A stream cut before the provider reported usage is charged as estimated.
+stream_usage_unreported_estimated_test() ->
+    Body =
+        ~"event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":7}}\n\n",
+    ?assertMatch(#{estimated := true}, charged(~"anthropic", #{~"max_tokens" => 100}, Body)).
+
+unserved_test() ->
+    [?assert(sekisho_gateway:unserved(C)) || C <- [400, 401, 404, 429, 500, 501, 503, 505, 529]],
+    [?assertNot(sekisho_gateway:unserved(C)) || C <- [502, 504, 520, 524, 598, 599]].
+
 %% --- retryable (ADR 0009) ---
 
-retryable_on_transport_error_test() ->
-    ?assert(sekisho_gateway:retryable({error, timeout})).
+%% Only a request that never connected is retried; anything else may have
+%% reached the provider and been billed (ADR 0015).
+retryable_on_connect_failure_test() ->
+    ?assert(sekisho_gateway:retryable({error, {failed_connect, []}})),
+    ?assertNot(sekisho_gateway:retryable({error, timeout})),
+    ?assertNot(sekisho_gateway:retryable({error, socket_closed_remotely})),
+    [
+        ?assertNot(sekisho_gateway:retryable({ok, {{~"HTTP/1.1", C, ~"x"}, [], ~"{}"}}))
+     || C <- [501, 502, 504, 520, 524]
+    ].
 
 retryable_on_429_test() ->
     ?assert(sekisho_gateway:retryable({ok, {{~"HTTP/1.1", 429, ~"Too Many Requests"}, [], ~"{}"}})).
@@ -213,7 +231,52 @@ charged(Format, Body, Bin) ->
 
 charged(Format, Body, Bin, Sse) ->
     Est = iolist_size(json:encode(Body)) div 4,
-    sekisho_gateway:sse_usage(Format, Body, Est, sekisho_gateway:sse_scan(Format, Bin, Sse)).
+    Scanned = sekisho_gateway:sse_scan(Format, Bin, Sse),
+    sekisho_gateway:sse_usage(Format, Body, Est, Scanned#{finished => true}).
+
+%% A stream cut short, even after it reported both counters, may have been
+%% billed for more than they say.
+stream_usage_unfinished_estimated_test() ->
+    Body =
+        ~"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":11,\"output_tokens\":1}}}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":7}}\n\n",
+    Sse = sekisho_gateway:sse_scan(~"anthropic", Body, sekisho_gateway:sse_new()),
+    ?assertMatch(
+        #{input := 11, output := 7, estimated := true},
+        sekisho_gateway:sse_usage(~"anthropic", #{~"max_tokens" => 100}, 3, Sse)
+    ).
+
+%% A stream that sent its terminal event is complete, even if the client closed
+%% before the provider's body ended; one that reported usage on the way but
+%% never finished is not.
+stream_usage_terminal_event_test() ->
+    Anthropic =
+        ~"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":11,\"output_tokens\":1}}}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":7}}\n\nevent: message_stop\r\ndata: {\"type\":\"message_stop\"}\n\n",
+    ?assertMatch(#{output := 7, estimated := false}, unended(~"anthropic", Anthropic)),
+    Usage = ~"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":9,\"completion_tokens\":4}}\n\n",
+    ?assertMatch(#{output := 4, estimated := true}, unended(~"openai", Usage)),
+    ?assertMatch(
+        #{output := 4, estimated := false}, unended(~"openai", <<Usage/binary, "data: [DONE]\n\n">>)
+    ).
+
+unended(Format, Bin) ->
+    Sse = sekisho_gateway:sse_scan(Format, Bin, sekisho_gateway:sse_new()),
+    sekisho_gateway:sse_usage(Format, #{~"max_tokens" => 100}, 3, Sse).
+
+unsent_test() ->
+    [
+        ?assert(sekisho_gateway:unsent(R))
+     || R <- [
+            {failed_connect, []},
+            {could_not_establish_ssl_tunnel, {"HTTP/1.1", 503, "Service Unavailable"}},
+            untunnelable_host,
+            http_client_unavailable
+        ]
+    ],
+    [
+        ?assertNot(sekisho_gateway:unsent(R))
+     || R <- [timeout, http_client_failed, socket_closed_remotely]
+    ],
+    ?assertNot(sekisho_gateway:retryable({error, http_client_failed})).
 
 bytewise(_Format, <<>>, Sse) ->
     Sse;
@@ -391,3 +454,114 @@ run_id_test() ->
             ~"", ~"a b", ~"a/b", ~"a\nb", ~"abc\n", ~"caf\x{e9}", ~"a,b", binary:copy(~"r", 129)
         ]
     ].
+
+run_id_required_by_run_limit_test() ->
+    ?assertEqual(
+        {error, ~"run id required"}, sekisho_gateway:run_id(#{}, #{run_cost_limit_micros => 0})
+    ),
+    ?assertEqual(
+        {ok, undefined}, sekisho_gateway:run_id(#{}, #{run_cost_limit_micros => undefined})
+    ).
+
+%% --- limited_request (ADR 0015) ---
+
+limited_request_test() ->
+    Prev = application:get_env(sekisho, pricing),
+    application:set_env(sekisho, pricing, #{
+        ~"m" => #{
+            input => 1, output => 1, cache_creation => 1, cache_read => 1, context_tokens => 8
+        },
+        ~"half" => #{input => 1, output => 1}
+    }),
+    try
+        Ok = #{~"max_tokens" => 10},
+        ?assertEqual(ok, sekisho_gateway:limited_request(~"anthropic", chat, ~"m", Ok)),
+        ?assertEqual(ok, sekisho_gateway:limited_request(~"anthropic", chat, ~"m", #{})),
+        ?assertMatch(
+            {refuse, ~"model_unpriced", _},
+            sekisho_gateway:limited_request(~"anthropic", chat, ~"x", Ok)
+        ),
+        [
+            ?assertMatch(
+                {refuse, ~"spend_request_refused", _},
+                sekisho_gateway:limited_request(~"anthropic", chat, ~"m", B)
+            )
+         || B <- [
+                #{~"max_tokens" => 0},
+                #{~"max_completion_tokens" => -1},
+                #{~"max_tokens" => ~"10"},
+                #{~"tools" => [#{~"type" => ~"web_fetch_20250910"}]},
+                #{~"tools" => [~"not a map"]},
+                #{~"tools" => null},
+                #{~"mcp_servers" => [#{}]},
+                #{~"container" => #{}}
+            ]
+        ],
+        ?assertEqual(
+            ok,
+            sekisho_gateway:limited_request(~"anthropic", chat, ~"m", #{
+                ~"tools" => [#{~"type" => ~"function"}, #{~"type" => ~"custom"}, #{~"name" => ~"t"}]
+            })
+        ),
+        ?assertMatch(
+            {refuse, ~"model_unpriced", _},
+            sekisho_gateway:limited_request(~"anthropic", chat, ~"half", Ok)
+        ),
+        ?assertMatch(
+            {refuse, ~"spend_request_refused", _},
+            sekisho_gateway:limited_request(~"openai", chat, ~"m", #{
+                ~"tools" => [#{~"name" => ~"t"}]
+            })
+        ),
+        ?assertMatch(
+            {refuse, ~"spend_request_refused", _},
+            sekisho_gateway:limited_request(~"openai", chat, ~"m", #{~"service_tier" => ~"priority"})
+        ),
+        ?assertEqual(
+            ok,
+            sekisho_gateway:limited_request(~"openai", embeddings, ~"m", #{
+                ~"input" => ~"x", ~"dimensions" => 8
+            })
+        ),
+        ?assertMatch(
+            {refuse, ~"spend_request_refused", _},
+            sekisho_gateway:limited_request(~"openai", embeddings, ~"m", #{~"messages" => []})
+        ),
+        Text = #{~"type" => ~"text", ~"text" => ~"hi"},
+        Long = Text#{~"cache_control" => #{~"type" => ~"ephemeral", ~"ttl" => ~"1h"}},
+        Short = Text#{~"cache_control" => #{~"type" => ~"ephemeral", ~"ttl" => ~"5m"}},
+        Msg = fun(Parts) -> #{~"messages" => [#{~"role" => ~"user", ~"content" => Parts}]} end,
+        [
+            ?assertMatch(
+                {refuse, ~"spend_request_refused", _},
+                sekisho_gateway:limited_request(F, chat, ~"m", B)
+            )
+         || {F, B} <- [
+                {~"anthropic", Msg([Long])},
+                {~"anthropic", #{~"system" => [Long]}},
+                {~"anthropic", #{
+                    ~"tools" => [#{~"name" => ~"t", ~"cache_control" => #{~"ttl" => ~"1h"}}]
+                }},
+                {
+                    ~"anthropic",
+                    Msg([#{~"type" => ~"tool_result", ~"content" => [#{~"type" => ~"audio"}]}])
+                },
+                {~"openai", Msg([#{~"type" => ~"input_audio"}])},
+                {~"openai", (Msg([Text]))#{~"n" => 8.0}}
+            ]
+        ],
+        [
+            ?assertEqual(ok, sekisho_gateway:limited_request(F, chat, ~"m", B))
+         || {F, B} <- [
+                {~"anthropic", Msg([Short, #{~"type" => ~"image"}, #{~"type" => ~"document"}])},
+                {~"anthropic", (Msg([Text]))#{~"max_tokens" => 5}},
+                {~"openai", Msg([Text, #{~"type" => ~"image_url"}])},
+                {~"openai", #{~"messages" => [#{~"role" => ~"user", ~"content" => ~"plain"}]}}
+            ]
+        ]
+    after
+        case Prev of
+            {ok, V} -> application:set_env(sekisho, pricing, V);
+            undefined -> application:unset_env(sekisho, pricing)
+        end
+    end.

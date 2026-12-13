@@ -27,6 +27,8 @@ issue(Team, UpstreamId, Budget) ->
 As `issue/3`, with options. `expires_at` (a `calendar:datetime()` in UTC) sets a
 hard expiry, after which the key fails verification; absent means never expires.
 `require_run_id => true` refuses requests that do not name their run (ADR 0014).
+`cost_limit_micros`, `daily_cost_limit_micros` and `run_cost_limit_micros` set
+spend limits in currency micros (ADR 0015).
 """.
 -spec issue(binary(), binary(), non_neg_integer() | infinity, map()) ->
     {ok, #{id := binary(), token := binary()}} | {error, term()}.
@@ -43,6 +45,7 @@ issue(Team, UpstreamId, Budget, Opts) when is_binary(Team), is_binary(UpstreamId
         team => Team,
         upstream_id => UpstreamId,
         spent_tokens => 0,
+        spent_cost_micros => 0,
         enabled => true,
         inserted_at => Now,
         updated_at => Now
@@ -60,6 +63,10 @@ issue(Team, UpstreamId, Budget, Opts) when is_binary(Team), is_binary(UpstreamId
         expires_at,
         rpm_limit,
         tpm_limit,
+        cost_limit_micros,
+        daily_cost_limit_micros,
+        run_cost_limit_micros,
+        spent_cost_micros,
         require_run_id,
         inserted_at,
         updated_at
@@ -171,8 +178,15 @@ maybe_expiry(Base, _Opts) ->
 maybe_limits(Base0, Opts) ->
     Base1 = maybe_limit(Base0, rpm_limit, maps:get(rpm_limit, Opts, undefined)),
     Base2 = maybe_limit(Base1, tpm_limit, maps:get(tpm_limit, Opts, undefined)),
+    Base3 = maybe_limit(Base2, cost_limit_micros, maps:get(cost_limit_micros, Opts, undefined)),
+    Base4 = maybe_limit(
+        Base3, daily_cost_limit_micros, maps:get(daily_cost_limit_micros, Opts, undefined)
+    ),
+    Base5 = maybe_limit(
+        Base4, run_cost_limit_micros, maps:get(run_cost_limit_micros, Opts, undefined)
+    ),
     case maps:get(require_run_id, Opts, false) of
-        Flag when is_boolean(Flag) -> Base2#{require_run_id => Flag}
+        Flag when is_boolean(Flag) -> Base5#{require_run_id => Flag}
     end.
 
 maybe_limit(Base, _Field, undefined) -> Base;

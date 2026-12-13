@@ -58,3 +58,58 @@ default_fallback_test() ->
             2_000_000, sekisho_pricing:cost_micros(~"unknown", usage(2_000_000, 0, 0, 0))
         )
     end).
+
+priced_test() ->
+    Prev = application:get_env(sekisho, pricing),
+    try
+        Full = #{
+            input => 1, output => 2, cache_creation => 0, cache_read => 0, context_tokens => 8
+        },
+        application:set_env(sekisho, pricing, #{
+            ~"m" => Full,
+            ~"partial" => #{input => 1, output => 2},
+            ~"float" => Full#{output => 2.5},
+            ~"negative" => Full#{cache_read => -1},
+            ~"no_context" => maps:remove(context_tokens, Full),
+            ~"zero_context" => Full#{context_tokens => 0}
+        }),
+        ?assert(sekisho_pricing:priced(~"m")),
+        ?assertNot(sekisho_pricing:priced(~"partial")),
+        ?assertNot(sekisho_pricing:priced(~"float")),
+        ?assertNot(sekisho_pricing:priced(~"negative")),
+        ?assertNot(sekisho_pricing:priced(~"no_context")),
+        ?assertNot(sekisho_pricing:priced(~"zero_context")),
+        ?assertNot(sekisho_pricing:priced(~"other")),
+        application:set_env(sekisho, pricing, #{default => #{input => 1}}),
+        ?assertNot(sekisho_pricing:priced(~"other")),
+        application:unset_env(sekisho, pricing),
+        ?assertNot(sekisho_pricing:priced(~"m"))
+    after
+        case Prev of
+            {ok, V} -> application:set_env(sekisho, pricing, V);
+            undefined -> application:unset_env(sekisho, pricing)
+        end
+    end.
+
+%% The whole window at the dearer of input and cache-write, plus the output,
+%% rounded up.
+worst_case_test() ->
+    Table = #{
+        ~"m" => #{
+            input => 2_000_000,
+            output => 6_000_000,
+            cache_creation => 2_500_000,
+            cache_read => 200_000,
+            context_tokens => 128_000
+        }
+    },
+    with_pricing(Table, fun() ->
+        ?assertEqual(320_000 + 60_000, sekisho_pricing:worst_case_micros(~"m", 1, 10_000)),
+        ?assertEqual(320_000, sekisho_pricing:worst_case_micros(~"m", 1, 0)),
+        ?assertEqual(3 * 320_000, sekisho_pricing:worst_case_micros(~"m", 3, 0))
+    end),
+    with_pricing(
+        #{~"tiny" => #{input => 1, output => 1, cache_creation => 0, context_tokens => 1}}, fun() ->
+            ?assertEqual(1, sekisho_pricing:worst_case_micros(~"tiny", 1, 0))
+        end
+    ).
