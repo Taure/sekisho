@@ -134,6 +134,14 @@ reply(~"/embeddings", _Body, Req) ->
     Resp =
         ~"{\"object\":\"list\",\"data\":[{\"object\":\"embedding\",\"index\":0,\"embedding\":[0.1,0.2,0.3]}],\"usage\":{\"prompt_tokens\":9,\"total_tokens\":9}}",
     cowboy_req:reply(200, json_ct(), Resp, Req);
+reply(~"/token", _Body, Req) ->
+    _ = ets:update_counter(sekisho_stub_state, token_requests, 1, {token_requests, 0}),
+    cowboy_req:reply(200, json_ct(), ~"{\"access_token\":\"ya29.stub\",\"expires_in\":3600}", Req);
+reply(<<"/publishers/anthropic/models/", _/binary>> = Path, _Body, Req) ->
+    _ = ets:update_counter(sekisho_stub_state, {vertex, Path}, 1, {{vertex, Path}, 0}),
+    Resp =
+        ~"{\"id\":\"msg_1\",\"content\":[],\"usage\":{\"input_tokens\":11,\"output_tokens\":7}}",
+    cowboy_req:reply(200, json_ct(), Resp, Req);
 reply(_Path, _Body, Req) ->
     cowboy_req:reply(200, json_ct(), ~"{}", Req).
 

@@ -18,6 +18,7 @@ See ADR 0012.
 %% Pure helpers, exported for unit tests.
 -export([key_from_headers/1, target_url/6, rewrite_body/4, usage/3, usage_only/1]).
 -export([sse_new/0, sse_scan/3, sse_usage/4, reason_tag/1, streamed/0]).
+-export([valid_model/3]).
 -export([upstream_error_body/2, retryable/1]).
 
 -export_type([result/0]).
@@ -33,7 +34,6 @@ See ADR 0012.
 -define(BODY_TIMEOUT, 30_000).
 -define(MAX_HEAP, 16_777_216).
 -define(MAX_OUTPUT, 4096).
--define(MAX_MODEL, 255).
 -define(MAX_N, 128).
 -define(MAX_LINE, 1_048_576).
 -define(SETTLE_TIMEOUT, 30_000).
@@ -94,8 +94,6 @@ with_body(Lane, Op, Key, Req) ->
 
 with_request(Lane, Op, Key, Body) ->
     case decode(Body) of
-        {ok, #{~"model" := Model}} when not is_binary(Model); byte_size(Model) > ?MAX_MODEL ->
-            bad_request(~"invalid model");
         {ok, #{~"stream_options" := Opts}} when not is_map(Opts), Opts =/= null ->
             bad_request(~"invalid stream_options");
         {ok, #{~"stream" := Stream}} when not is_boolean(Stream) ->
@@ -177,16 +175,27 @@ read_chunks(Req0, Left, Deadline, Acc) ->
             end
     end.
 
+%% The model is checked against the stored upstream's auth mode before
+%% `resolve/1`, so a refused request never mints a GCP token.
 forward_authorized(Lane, Op, Key, BodyMap) ->
-    {ok, Upstream} = sekisho_upstreams:get(maps:get(upstream_id, Key)),
+    Model = maps:get(~"model", BodyMap, undefined),
+    {ok, #{auth_mode := AuthMode} = Upstream} = sekisho_upstreams:get(maps:get(upstream_id, Key)),
     Format = atom_to_binary(Lane),
+    case valid_model(Format, AuthMode, Model) of
+        true ->
+            forward_model(Format, Op, Key, BodyMap, Model, Upstream);
+        false ->
+            {status, 400, json_headers(), json(#{error => ~"invalid model"})}
+    end.
+
+forward_model(Format, Op, Key, BodyMap, Model, Upstream) ->
     case sekisho_upstreams:resolve(Upstream) of
         {ok, #{base_url := BaseUrl, auth_mode := AuthMode, headers := AuthHeaders}} ->
-            Model = maps:get(~"model", BodyMap, ~"unknown"),
             %% Only chat streams; embeddings have no streaming semantics.
             Stream = (maps:get(~"stream", BodyMap, false) =:= true) andalso Op =:= chat,
             Sent = rewrite_body(Format, AuthMode, output_cap(Format, Op, BodyMap), Stream),
-            Url = target_url(Format, Op, AuthMode, BaseUrl, Sent, Stream),
+            %% From BodyMap, not Sent: the Vertex rewrite strips the model.
+            Url = target_url(Format, Op, AuthMode, BaseUrl, BodyMap, Stream),
             case Stream of
                 true ->
                     {stream, 200, sse_headers(), #{
@@ -606,6 +615,24 @@ target_url(~"anthropic", chat, ~"gcp_oauth", Base, Body, Stream) ->
             false -> ~":rawPredict"
         end,
     <<Base/binary, "/publishers/anthropic/models/", Model/binary, Action/binary>>.
+
+-doc """
+Whether a request's `model` is safe to forward to an upstream of this format
+and auth mode. The Vertex lane (`anthropic` with `gcp_oauth`) puts the model in
+the URL path of a request that carries the operator's GCP token, so there it
+must be 1 to 128 of `A-Z a-z 0-9 . _ @ -`: no `/`, `?`, `#`, `%` or `:` that
+could steer the path or query on the Vertex host. Everywhere else the model only
+travels in the JSON body, so it must be 1 to 255 bytes of printable ASCII
+(`0x21` to `0x7E`), which admits `google/gemini-2.0-flash-001` and
+`ft:gpt-4o-mini:org:custom:abc123`.
+""".
+-spec valid_model(binary(), binary(), term()) -> boolean().
+valid_model(~"anthropic", ~"gcp_oauth", Model) when is_binary(Model) ->
+    re:run(Model, ~"\\A[A-Za-z0-9._@-]{1,128}\\z", [{capture, none}]) =:= match;
+valid_model(_Format, _AuthMode, Model) when is_binary(Model) ->
+    re:run(Model, ~"\\A[\\x21-\\x7E]{1,255}\\z", [{capture, none}]) =:= match;
+valid_model(_Format, _AuthMode, _Model) ->
+    false.
 
 -doc "Rewrite the request body only as the upstream requires.".
 -spec rewrite_body(binary(), binary(), map(), boolean()) -> map().
