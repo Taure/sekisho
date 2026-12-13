@@ -22,5 +22,7 @@ fields() ->
         #kura_field{name = cache_read_tokens, type = bigint, nullable = false, default = 0},
         %% Computed cost in micros (millionths of a currency unit) at request time.
         #kura_field{name = cost_micros, type = bigint, nullable = false, default = 0},
+        %% The run this request belongs to (`x-sekisho-run-id`), when sent.
+        #kura_field{name = run_id, type = string, nullable = true},
         #kura_field{name = inserted_at, type = utc_datetime, nullable = false}
     ].

@@ -369,3 +369,23 @@ body_model_test() ->
             42
         ]
     ].
+
+%% --- run_id ---
+
+run_id_test() ->
+    ?assertEqual({ok, undefined}, sekisho_gateway:run_id(#{}, #{})),
+    ?assertEqual({ok, undefined}, sekisho_gateway:run_id(#{}, #{require_run_id => false})),
+    ?assertEqual(
+        {error, ~"run id required"}, sekisho_gateway:run_id(#{}, #{require_run_id => true})
+    ),
+    [
+        ?assertEqual({ok, Id}, sekisho_gateway:run_id(#{~"x-sekisho-run-id" => Id}, #{}))
+     || Id <- [~"r", ~"run-1", ~"2026-12-13T16:00:00Z", ~"a.b_c:d-e", binary:copy(~"r", 128)]
+    ],
+    [
+        ?assertEqual(
+            {error, ~"invalid run id"},
+            sekisho_gateway:run_id(#{~"x-sekisho-run-id" => Id}, #{require_run_id => true})
+        )
+     || Id <- [~"", ~"a b", ~"a/b", ~"a\nb", ~"caf\x{e9}", ~"a,b", binary:copy(~"r", 129)]
+    ].

@@ -7,7 +7,7 @@ directly - the "compliance evidence" surface. See ADR 0006.
 - `GET /admin/keys` - list virtual keys, **without** any secret material
   (`token_hash`/`token_salt` are never returned).
 - `GET /admin/usage` - the usage ledger, filterable by `team`, `virtual_key_id`,
-  `upstream_id`, `model`.
+  `upstream_id`, `model`, `run_id`.
 - `GET /admin/audit` - the audit log, filterable by `event`, `team`,
   `virtual_key_id`.
 
@@ -33,7 +33,7 @@ list_keys(Req) ->
 
 list_usage(Req) ->
     with_admin(Req, fun() ->
-        Filters = filters(Req, [team, virtual_key_id, upstream_id, model]),
+        Filters = filters(Req, [team, virtual_key_id, upstream_id, model, run_id]),
         list(?USAGE_SCHEMA, Filters, Req, fun row_view/1)
     end).
 
