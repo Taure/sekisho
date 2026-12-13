@@ -104,11 +104,12 @@ worst_case_test() ->
         }
     },
     with_pricing(Table, fun() ->
-        ?assertEqual(320_000 + 60_000, sekisho_pricing:worst_case_micros(~"m", 10_000)),
-        ?assertEqual(320_000, sekisho_pricing:worst_case_micros(~"m", 0))
+        ?assertEqual(320_000 + 60_000, sekisho_pricing:worst_case_micros(~"m", 1, 10_000)),
+        ?assertEqual(320_000, sekisho_pricing:worst_case_micros(~"m", 1, 0)),
+        ?assertEqual(3 * 320_000, sekisho_pricing:worst_case_micros(~"m", 3, 0))
     end),
     with_pricing(
         #{~"tiny" => #{input => 1, output => 1, cache_creation => 0, context_tokens => 1}}, fun() ->
-            ?assertEqual(1, sekisho_pricing:worst_case_micros(~"tiny", 0))
+            ?assertEqual(1, sekisho_pricing:worst_case_micros(~"tiny", 1, 0))
         end
     ).

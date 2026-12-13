@@ -16,7 +16,7 @@ See ADR 0012.
 
 -export([forward/3, stream/4]).
 %% Pure helpers, exported for unit tests.
--export([limited_request/4]).
+-export([limited_request/4, unserved/1]).
 -export([key_from_headers/1, run_id/2, target_url/6, rewrite_body/4, usage/3, usage_only/1]).
 -export([sse_new/0, sse_scan/3, sse_usage/4, reason_tag/1, streamed/0]).
 -export([valid_model/3]).
@@ -213,12 +213,12 @@ spend(Format, Op, Key, Model, BodyMap) ->
 spend_limited(Format, Op, Key, Model, BodyMap) ->
     case limited_request(Format, Op, Model, BodyMap) of
         ok ->
-            Output =
+            {Inputs, Output} =
                 case Op of
-                    chat -> max_output(output_cap(Format, Op, BodyMap), 0);
-                    embeddings -> 0
+                    chat -> {1, max_output(output_cap(Format, Op, BodyMap), 0)};
+                    embeddings -> {inputs(BodyMap), 0}
                 end,
-            spend_reserved(Key, Model, sekisho_pricing:worst_case_micros(Model, Output));
+            spend_reserved(Key, Model, sekisho_pricing:worst_case_micros(Model, Inputs, Output));
         {refuse, Event, Message} ->
             spend_audit(Event, Key, Model, #{}),
             bad_request(Message)
@@ -237,20 +237,71 @@ worst case cannot include.
     ok | {refuse, binary(), binary()}.
 limited_request(Format, Op, Model, BodyMap) ->
     Unknown = maps:keys(maps:without(allowed_fields(Format, Op), BodyMap)),
-    case
-        {sekisho_pricing:priced(Model), caps_valid(BodyMap), Unknown, server_side(Format, BodyMap)}
-    of
-        {false, _, _, _} ->
+    Checks = {
+        sekisho_pricing:priced(Model),
+        caps_valid(BodyMap),
+        Unknown,
+        server_side(Format, BodyMap),
+        rate_changing(Format, BodyMap)
+    },
+    case Checks of
+        {false, _, _, _, _} ->
             {refuse, ~"model_unpriced", ~"model not priced"};
-        {_, false, _, _} ->
+        {_, false, _, _, _} ->
             {refuse, ~"spend_request_refused", ~"invalid output cap"};
-        {_, _, [_ | _], _} ->
+        {_, _, [_ | _], _, _} ->
             {refuse, ~"spend_request_refused", ~"field not allowed under a spend limit"};
-        {_, _, _, true} ->
+        {_, _, _, true, _} ->
             {refuse, ~"spend_request_refused", ~"server-side tools not allowed"};
-        {true, true, [], false} ->
+        {_, _, _, _, true} ->
+            {refuse, ~"spend_request_refused", ~"content not allowed under a spend limit"};
+        {true, true, [], false, false} ->
             ok
     end.
+
+%% Embedding inputs are billed per item, each up to the context window.
+inputs(#{~"input" := [First | _] = Items}) when not is_integer(First) -> length(Items);
+inputs(_Body) -> 1.
+
+%% Content billed at a rate the price table does not hold: cache writes kept
+%% for an hour (twice the input rate), and audio or other content types.
+rate_changing(Format, Body) ->
+    Parts = [maps:get(K, Body, []) || K <- [~"messages", ~"system", ~"tools"]],
+    long_cache(Parts) orelse lists:any(fun(M) -> odd_content(Format, M) end, messages(Body)).
+
+long_cache(#{~"cache_control" := #{~"ttl" := Ttl}}) when Ttl =/= ~"5m" -> true;
+long_cache(#{~"cache_control" := Control}) when not is_map(Control) -> true;
+long_cache(Map) when is_map(Map) -> long_cache(maps:values(Map));
+long_cache(List) when is_list(List) -> lists:any(fun long_cache/1, List);
+long_cache(_Value) -> false.
+
+messages(#{~"messages" := Messages}) when is_list(Messages) -> Messages;
+messages(_Body) -> [].
+
+odd_content(Format, #{~"content" := Parts}) when is_list(Parts) ->
+    lists:any(fun(Part) -> odd_part(Format, Part) end, Parts);
+odd_content(_Format, _Message) ->
+    false.
+
+odd_part(~"anthropic", #{~"type" := ~"tool_result", ~"content" := Inner}) when is_list(Inner) ->
+    lists:any(fun(Part) -> odd_part(~"anthropic", Part) end, Inner);
+odd_part(Format, #{~"type" := Type}) ->
+    not lists:member(Type, content_types(Format));
+odd_part(_Format, _Part) ->
+    true.
+
+content_types(~"anthropic") ->
+    [
+        ~"text",
+        ~"image",
+        ~"document",
+        ~"tool_use",
+        ~"tool_result",
+        ~"thinking",
+        ~"redacted_thinking"
+    ];
+content_types(_Format) ->
+    [~"text", ~"image_url", ~"file"].
 
 allowed_fields(~"anthropic", _Op) ->
     [
@@ -299,7 +350,7 @@ caps_valid(Body) ->
     [] =:=
         [
             Cap
-         || Cap <- [~"max_tokens", ~"max_completion_tokens"],
+         || Cap <- [~"max_tokens", ~"max_completion_tokens", ~"n"],
             not cap_valid(maps:get(Cap, Body, absent))
         ].
 
@@ -444,13 +495,23 @@ request(Format, Op, Key, Model, Estimate, Request) ->
             {status, 502, json_headers(), json(#{error => ~"upstream error"})}
     end.
 
-%% A gateway or edge timeout (502, 504, 524) may come after the provider has
-%% accepted the request and billed it, so it is charged the estimate; any other
-%% error status means the request was not served.
-settled_error(Code, Key, Model, Estimate) when Code =:= 502; Code =:= 504; Code =:= 524 ->
-    account(Key, Model, estimated(Key, Model, Estimate));
-settled_error(_Code, Key, _Model, _Estimate) ->
-    sekisho_spend:release(Key).
+%% Statuses the provider may have billed for are charged the estimate; see
+%% `unserved/1`.
+settled_error(Code, Key, Model, Estimate) ->
+    case unserved(Code) of
+        true -> sekisho_spend:release(Key);
+        false -> account(Key, Model, estimated(Key, Model, Estimate))
+    end.
+
+-doc """
+Whether an upstream error status means the request was not served, so it cost
+nothing: a 4xx, or a 5xx the provider sends instead of running the request.
+Any other 5xx (a gateway or edge timeout such as 502, 504, 520, 524) may come
+after the provider ran it and is charged.
+""".
+-spec unserved(non_neg_integer()) -> boolean().
+unserved(Code) ->
+    Code < 500 orelse lists:member(Code, [500, 501, 503, 505, 529]).
 
 %% A request that never connected cost nothing. Any other failure (a timeout,
 %% a connection cut mid-response) may have reached the provider, which bills
@@ -512,10 +573,12 @@ estimated(#{id := KeyId} = Key, Model, #{input := In, output := Out} = Estimate)
 
 %% Charged when the real usage is unknown: the request body's bytes divided by
 %% four as input, and the output cap as output. Embeddings produce no output.
+%% Marked `estimated`: under a spend limit it is charged at least what the
+%% request held (`sekisho_ledger:record/3`).
 estimate(chat, Body, Encoded) ->
-    usage_map(byte_size(Encoded) div 4, max_output(Body, 0));
+    (usage_map(byte_size(Encoded) div 4, max_output(Body, 0)))#{estimated => true};
 estimate(embeddings, _Body, Encoded) ->
-    usage_map(byte_size(Encoded) div 4, 0).
+    (usage_map(byte_size(Encoded) div 4, 0))#{estimated => true}.
 
 %% Bounded retry on transport errors and retryable statuses (429, 5xx) with
 %% exponential backoff + jitter. The forward is an idempotent re-send of the same
@@ -535,9 +598,7 @@ request_with_retries(Request, HttpOpts, Attempt) ->
 %% Only a request that never connected is retried: any other error may have
 %% reached the provider, and a retry would be billed again.
 retryable({error, {failed_connect, _}}) -> true;
-retryable({ok, {{_, 429, _}, _, _}}) -> true;
-retryable({ok, {{_, Code, _}, _, _}}) when Code =:= 502; Code =:= 504; Code =:= 524 -> false;
-retryable({ok, {{_, Code, _}, _, _}}) when Code >= 500, Code =< 599 -> true;
+retryable({ok, {{_, Code, _}, _, _}}) -> lists:member(Code, [429, 500, 503, 529]);
 retryable(_) -> false.
 
 backoff(Attempt) ->
@@ -615,10 +676,12 @@ await_first(ReqId, Code, Headers, Req0, Spec) ->
     end.
 
 %% As `settled_error/4`.
-stream_error_status(Spec, Code) when Code =:= 502; Code =:= 504; Code =:= 524 ->
-    settle(Spec, sse_new());
-stream_error_status(Spec, _Code) ->
-    release(Spec).
+%% httpc streams only a 200, so any other 2xx arrives here, and is charged.
+stream_error_status(Spec, Code) ->
+    case Code >= 300 andalso unserved(Code) of
+        true -> release(Spec);
+        false -> settle(Spec, sse_new())
+    end.
 
 %% As `failed/4`: uncharged only if the request never connected.
 stream_failed(Spec, {failed_connect, _}) -> release(Spec);
@@ -1020,7 +1083,8 @@ sse_usage(Format, Body, InputEstimate, #{carry := Carry, seen := Seen0, bytes :=
         input => In,
         output => maps:get(output, Seen, max_output(Body, Bytes)),
         cache_creation => Cc,
-        cache_read => Cr
+        cache_read => Cr,
+        estimated => not (is_map_key(input, Seen) andalso is_map_key(output, Seen))
     }.
 
 max_output(Body, Bytes) ->

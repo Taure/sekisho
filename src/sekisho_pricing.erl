@@ -30,7 +30,7 @@ input a request costs cannot be known from its size.
 
 -include_lib("kernel/include/logger.hrl").
 
--export([cost_micros/2, priced/1, worst_case_micros/2]).
+-export([cost_micros/2, priced/1, worst_case_micros/3]).
 
 -define(PER_MILLION, 1_000_000).
 
@@ -63,12 +63,13 @@ priced(Model) ->
     end.
 
 -doc """
-The most a request for `Model` with `Output` output tokens can cost, in micros,
-rounded up: its context window as input at the dearer of the input and
+The most a request for `Model` with `Inputs` inputs (1 for chat; embedding
+items are billed one window each) and `Output` output tokens can cost, in
+micros, rounded up: a context window per input at the dearer of the input and
 cache-write rates, plus its output. Only for a model `priced/1` accepts.
 """.
--spec worst_case_micros(binary(), non_neg_integer()) -> non_neg_integer().
-worst_case_micros(Model, Output) ->
+-spec worst_case_micros(binary(), pos_integer(), non_neg_integer()) -> non_neg_integer().
+worst_case_micros(Model, Inputs, Output) ->
     case application:get_env(sekisho, pricing, #{}) of
         #{Model := #{context_tokens := Ctx, input := I, output := O, cache_creation := C}} when
             is_integer(Ctx), is_integer(I), is_integer(O), is_integer(C)
@@ -78,7 +79,7 @@ worst_case_micros(Model, Output) ->
                     true -> I;
                     false -> C
                 end,
-            (Ctx * InputRate + Output * O + ?PER_MILLION - 1) div ?PER_MILLION
+            (Inputs * Ctx * InputRate + Output * O + ?PER_MILLION - 1) div ?PER_MILLION
     end.
 
 rates(Model) ->

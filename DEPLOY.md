@@ -124,9 +124,14 @@ provider-side tools (web search, MCP servers, code execution). A global value
 that is not a non-negative integer counts as 0 and is logged at boot. See
 [ADR 0015](docs/adr/0015-spend-limits.md).
 
+Price a model with tiered rates at its highest tier, and give `context_tokens`
+as the model's full window.
+
 The migration that adds the limits builds an index on the usage ledger without
 `CONCURRENTLY`, which blocks ledger writes while it builds. On a large ledger,
-deploy it in a quiet window.
+deploy it in a quiet window. Stop nodes running the previous version before the
+new one starts (a recreate rollout): they do not update the spend counter the
+limits read.
 
 ## Configure providers + keys
 

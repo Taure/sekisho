@@ -91,7 +91,10 @@ is_stream(Body) ->
 
 json_reply(Path, Body, Req) ->
     timer:sleep(delay(Body)),
-    case {field(~"sekisho_test_garbage", Body), field(~"sekisho_test_embeddings", Body)} of
+    Garbage =
+        field(~"sekisho_test_garbage", Body) =:= true orelse
+            field(~"model", Body) =:= ~"garbage-claude",
+    case {Garbage, field(~"sekisho_test_embeddings", Body)} of
         {true, _} -> cowboy_req:reply(200, json_ct(), ~"<html>not json</html>", Req);
         {_, [Rows, Dims]} -> cowboy_req:reply(200, json_ct(), embeddings(Rows, Dims), Req);
         _ -> reply(Path, Body, Req)

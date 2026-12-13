@@ -7,8 +7,8 @@ Date: 2026-06-01
 Accepted (v0.1). Refines the forward path from
 [ADR 0001](0001-gateway-security-model.md). Amended by
 [ADR 0015](0015-spend-limits.md): only a request that never connected is
-retried, other transport errors and `502`/`504`/`524` are charged their estimate
-and not retried, and requests carry `connection: close`.
+retried, along with `429`, `500`, `503` and `529`; other transport errors and
+other `5xx` are charged and not retried, and requests carry `connection: close`.
 
 ## Context
 

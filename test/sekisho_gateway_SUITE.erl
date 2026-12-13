@@ -70,6 +70,7 @@
     spend_expired_reservation_charged/1,
     spend_unknown_field_refused/1,
     spend_gateway_timeout_charged/1,
+    spend_unknown_usage_charged_held/1,
     vertex_model_in_path/1,
     steering_models_refused/1,
     body_model_names_accepted/1
@@ -152,6 +153,7 @@ all() ->
         spend_expired_reservation_charged,
         spend_unknown_field_refused,
         spend_gateway_timeout_charged,
+        spend_unknown_usage_charged_held,
         vertex_model_in_path,
         steering_models_refused,
         body_model_names_accepted
@@ -881,6 +883,20 @@ spend_gateway_timeout_charged(Config) ->
         [#{cost_micros := Cost}] = ledger_rows(KeyId),
         ?assert(Cost > 0),
         ?assertEqual(0, reservations(KeyId))
+    end).
+
+%% A 2xx whose usage cannot be read may have cost anything up to the hold, so
+%% it is charged the hold (100 + 10 tokens: 110_000), not the size-based
+%% estimate (about 24_000).
+spend_unknown_usage_charged_held(Config) ->
+    with_spend_pricing(fun() ->
+        UpId = stub_upstream(Config, ~"spend-unknown"),
+        {ok, #{id := KeyId, token := Token}} =
+            sekisho_keys:issue(~"team-spend", UpId, infinity, #{cost_limit_micros => 1_000_000}),
+        Msg = (spend_msg())#{~"model" => ~"garbage-claude"},
+        ?assertMatch({200, _}, post("/anthropic/v1/messages", Token, Msg)),
+        ?assertMatch([#{cost_micros := 110_000}], ledger_rows(KeyId)),
+        {ok, #{spent_cost_micros := 110_000}} = sekisho_upstreams_get_key(KeyId)
     end).
 
 revoke_endpoint_disables_key(Config) ->
@@ -1795,7 +1811,11 @@ with_spend_pricing(Fun) ->
         context_tokens => 12
     },
     application:set_env(sekisho, pricing, #{
-        ~"claude" => Rates, ~"slow-claude" => Rates, ~"timeout-claude" => Rates, ~"m" => Rates
+        ~"claude" => Rates,
+        ~"slow-claude" => Rates,
+        ~"timeout-claude" => Rates,
+        ~"garbage-claude" => Rates#{context_tokens => 100},
+        ~"m" => Rates
     }),
     try
         Fun()

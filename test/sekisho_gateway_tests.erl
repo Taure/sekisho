@@ -147,9 +147,19 @@ stream_usage_anthropic_cached_test() ->
     Body =
         ~"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":11,\"cache_creation_input_tokens\":30,\"cache_read_input_tokens\":120,\"output_tokens\":1}}}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":7}}\n\n",
     ?assertEqual(
-        #{input => 11, output => 7, cache_creation => 30, cache_read => 120},
+        #{input => 11, output => 7, cache_creation => 30, cache_read => 120, estimated => false},
         charged(~"anthropic", #{~"max_tokens" => 100}, Body)
     ).
+
+%% A stream cut before the provider reported usage is charged as estimated.
+stream_usage_unreported_estimated_test() ->
+    Body =
+        ~"event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":7}}\n\n",
+    ?assertMatch(#{estimated := true}, charged(~"anthropic", #{~"max_tokens" => 100}, Body)).
+
+unserved_test() ->
+    [?assert(sekisho_gateway:unserved(C)) || C <- [400, 401, 404, 429, 500, 501, 503, 505, 529]],
+    [?assertNot(sekisho_gateway:unserved(C)) || C <- [502, 504, 520, 524, 598, 599]].
 
 %% --- retryable (ADR 0009) ---
 
@@ -158,7 +168,11 @@ stream_usage_anthropic_cached_test() ->
 retryable_on_connect_failure_test() ->
     ?assert(sekisho_gateway:retryable({error, {failed_connect, []}})),
     ?assertNot(sekisho_gateway:retryable({error, timeout})),
-    ?assertNot(sekisho_gateway:retryable({error, socket_closed_remotely})).
+    ?assertNot(sekisho_gateway:retryable({error, socket_closed_remotely})),
+    [
+        ?assertNot(sekisho_gateway:retryable({ok, {{~"HTTP/1.1", C, ~"x"}, [], ~"{}"}}))
+     || C <- [501, 502, 504, 520, 524]
+    ].
 
 retryable_on_429_test() ->
     ?assert(sekisho_gateway:retryable({ok, {{~"HTTP/1.1", 429, ~"Too Many Requests"}, [], ~"{}"}})).
@@ -467,7 +481,39 @@ limited_request_test() ->
         ?assertMatch(
             {refuse, ~"spend_request_refused", _},
             sekisho_gateway:limited_request(~"openai", embeddings, ~"m", #{~"messages" => []})
-        )
+        ),
+        Text = #{~"type" => ~"text", ~"text" => ~"hi"},
+        Long = Text#{~"cache_control" => #{~"type" => ~"ephemeral", ~"ttl" => ~"1h"}},
+        Short = Text#{~"cache_control" => #{~"type" => ~"ephemeral", ~"ttl" => ~"5m"}},
+        Msg = fun(Parts) -> #{~"messages" => [#{~"role" => ~"user", ~"content" => Parts}]} end,
+        [
+            ?assertMatch(
+                {refuse, ~"spend_request_refused", _},
+                sekisho_gateway:limited_request(F, chat, ~"m", B)
+            )
+         || {F, B} <- [
+                {~"anthropic", Msg([Long])},
+                {~"anthropic", #{~"system" => [Long]}},
+                {~"anthropic", #{
+                    ~"tools" => [#{~"name" => ~"t", ~"cache_control" => #{~"ttl" => ~"1h"}}]
+                }},
+                {
+                    ~"anthropic",
+                    Msg([#{~"type" => ~"tool_result", ~"content" => [#{~"type" => ~"audio"}]}])
+                },
+                {~"openai", Msg([#{~"type" => ~"input_audio"}])},
+                {~"openai", (Msg([Text]))#{~"n" => 8.0}}
+            ]
+        ],
+        [
+            ?assertEqual(ok, sekisho_gateway:limited_request(F, chat, ~"m", B))
+         || {F, B} <- [
+                {~"anthropic", Msg([Short, #{~"type" => ~"image"}, #{~"type" => ~"document"}])},
+                {~"anthropic", (Msg([Text]))#{~"max_tokens" => 5}},
+                {~"openai", Msg([Text, #{~"type" => ~"image_url"}])},
+                {~"openai", #{~"messages" => [#{~"role" => ~"user", ~"content" => ~"plain"}]}}
+            ]
+        ]
     after
         case Prev of
             {ok, V} -> application:set_env(sekisho, pricing, V);

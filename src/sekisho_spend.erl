@@ -29,9 +29,10 @@ tokens and that cost, and a `spend_reservation_expired` log event. The provider
 may have billed it, so an unknown outcome costs budget instead of freeing it.
 
 The check and the reservation run under a transaction-scoped advisory lock, so
-concurrent requests see each other's reservations: one per key, or one for the
-whole gateway when the global limit is set. Waiting for it longer than 2 s fails
-the request with an error.
+concurrent requests see each other's reservations: the key's lock, after the
+whole gateway's when the global limit is set. A global limit therefore
+serialises admission across the gateway. Waiting longer than 2 s fails the
+request with an error.
 """.
 
 -include_lib("kernel/include/logger.hrl").
@@ -65,7 +66,7 @@ the request with an error.
     SELECT e.id, e.virtual_key_id, k.team, k.upstream_id, e.model, 0, 0, 0, 0,
         e.amount_micros, e.run_id, now()
     FROM e JOIN sekisho_virtual_keys k ON k.id = e.virtual_key_id
-    RETURNING virtual_key_id
+    RETURNING virtual_key_id, team, model, cost_micros, run_id
     """
 ).
 -define(DEFAULT_TTL_S, 900).
@@ -93,11 +94,41 @@ reserve(Key, Model, WorstCase) ->
                     sekisho_repo:transaction(fun() ->
                         reserve_locked(Limits, Key, Model, WorstCase)
                     end)
+                of
+                    {reserved, Outcome, Expired} ->
+                        ok = expired(Expired),
+                        Outcome;
+                    {error, _} = Err ->
+                        Err
                 catch
                     Class:Reason -> {error, {Class, reason(Reason)}}
                 end,
             held(Result)
     end.
+
+%% Written after the charge commits, as `sekisho_ledger:record/3` does.
+expired(Rows) ->
+    _ = [
+        begin
+            ?LOG_WARNING(#{event => spend_reservation_expired, virtual_key_id => KeyId}),
+            sekisho_audit:write(#{
+                event => ~"spend_reservation_expired",
+                virtual_key_id => KeyId,
+                team => Team,
+                model => Model,
+                detail => sekisho_ledger:with_run_id(#{run_id => RunId}, #{cost_micros => Cost})
+            })
+        end
+     || #{
+            virtual_key_id := KeyId,
+            team := Team,
+            model := Model,
+            cost_micros := Cost,
+            run_id := RunId
+        } <-
+            Rows
+    ],
+    ok.
 
 held({ok, #{spend_reservation := Id} = Held}) ->
     Owner = self(),
@@ -130,19 +161,13 @@ release(_Key) ->
 
 reserve_locked(Limits, #{id := KeyId} = Key, Model, WorstCase) ->
     {ok, _} = sekisho_repo:query(~"SET LOCAL lock_timeout = '2s'", []),
-    {ok, _} =
-        case lists:keymember(global, 1, Limits) of
-            true -> sekisho_repo:query(?GLOBAL_LOCK, []);
-            false -> sekisho_repo:query(?KEY_LOCK, [KeyId])
-        end,
+    %% Always in this order, so the two never deadlock.
+    _ = [{ok, _} = sekisho_repo:query(?GLOBAL_LOCK, []) || lists:keymember(global, 1, Limits)],
+    {ok, _} = sekisho_repo:query(?KEY_LOCK, [KeyId]),
     {ok, Expired} = sekisho_repo:query(?EXPIRE, []),
-    _ = [
-        ?LOG_WARNING(#{event => spend_reservation_expired, virtual_key_id => K})
-     || #{virtual_key_id := K} <- Expired
-    ],
     case check(Limits, Key, WorstCase) of
-        ok -> hold(Key, Model, WorstCase);
-        Other -> Other
+        ok -> {reserved, hold(Key, Model, WorstCase), Expired};
+        Other -> {reserved, Other, Expired}
     end.
 
 %% Renews the reservation while the request process lives. It stops when the
@@ -198,7 +223,7 @@ hold(#{id := KeyId} = Key, Model, WorstCase) ->
             [Id, KeyId, RunId, Model, WorstCase, ttl()]
         )
     of
-        {ok, _} -> {ok, Key#{spend_reservation => Id}};
+        {ok, _} -> {ok, Key#{spend_reservation => Id, spend_held_micros => WorstCase}};
         {error, _} = Err -> Err
     end.
 

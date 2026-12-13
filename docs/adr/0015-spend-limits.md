@@ -39,7 +39,9 @@ the request is forwarded and before the provider credential is resolved:
   as `0` and is logged, so a typo stops spend instead of lifting the limit.
 - **Worst case.** A request's worst case is its model's whole context window as
   input, at the dearer of the input and cache-write rates, plus its output cap
-  (ADR 0012's output cap, so every chat request has one) times its `n`. The input
+  (ADR 0012's output cap, so every chat request has one) times its `n`. An
+  embeddings request holds one window per input item, since each is billed. The
+  input
   a request costs cannot be known from its size: an image or a document fetched
   by URL, a short base64 image or text of one-character tokens can cost 50 to
   100 times its bytes / 4. The window is the only bound the provider enforces,
@@ -51,14 +53,19 @@ the request is forwarded and before the provider credential is resolved:
   which deletes the reservation in the same transaction, or until it ends
   uncharged. The check and the insert run under a transaction-scoped advisory
   lock, so concurrent requests see each other's reservations and cannot together
-  pass a limit: a lock per key, or one for the whole gateway when the global limit
-  is set. A request that waits more than 2 s for it gets `503`.
+  pass a limit: always the key's lock, taken after the whole gateway's lock when
+  the global limit is set. A request that waits more than 2 s gets `503`.
+- **Unknown outcomes are charged the hold.** When the provider's usage is not
+  known (a stream cut before it reported usage, a timeout, a body that cannot be
+  read), the request is charged at least what it held, the bound on what the
+  provider can bill, not an estimate from its size. If its reservation expired
+  first, and was charged then, only any difference is charged.
 - **Renewal and expiry.** While the request process lives, a holder process
   renews its reservation every third of `spend_reservation_ttl_s` (default
   900 s), so a stream of any length keeps its hold. A reservation that expires
   all the same (its node died, or its charge could not be written) is charged at
   its worst case: a ledger row with that cost and no tokens, and a
-  `spend_reservation_expired` log event. The provider may have billed it, so an
+  `spend_reservation_expired` audit entry. The provider may have billed it, so an
   unknown outcome costs budget instead of freeing it.
 - **Requests that can be priced.** When any limit applies, a request is refused
   with `400` unless it can be priced in advance:
@@ -72,6 +79,13 @@ the request is forwarded and before the provider credential is resolved:
     (`field not allowed under a spend limit`). Anything else may change the rate
     or add fees no price table holds: a priority service tier, audio output,
     predicted outputs, web search options, `mcp_servers`, `container`;
+  - no content billed at a rate the price table does not hold: a
+    `cache_control` with a `ttl` other than `5m` (one-hour cache writes cost
+    twice the input rate), or a content part type outside `text`, `image`,
+    `document`, `tool_use`, `tool_result`, `thinking`, `redacted_thinking`
+    (Anthropic) or `text`, `image_url`, `file` (OpenAI), such as audio
+    (`content not allowed under a spend limit`);
+  - `n`, when present, is a positive integer;
   - no provider-side tools: every `tools[]` entry is a custom or function tool;
     on the OpenAI format each names its `type` (`server-side tools not
     allowed`). Web search, web fetch, MCP and code execution run at the provider,
@@ -79,15 +93,16 @@ the request is forwarded and before the provider credential is resolved:
 
   Keys without a limit keep ADR 0008's behaviour.
 - **Errors may cost money.** A non-streaming request is retried only when it
-  never connected (`failed_connect`); a timeout or a connection cut mid-response
-  may have reached the provider, which bills what it generated, so it is not
-  retried and is charged its estimate (as a stream cut short already is). A
-  `502`, `504` or `524` is a gateway or edge timeout that may come after the
-  provider accepted the request, so it too is charged its estimate and not
-  retried. Every `2xx` is charged. Requests carry `connection: close`, because
-  `httpc` re-sends a request by itself when a reused connection drops after the
-  provider received it. This amends ADR 0009, which retried every transport
-  error and 5xx and charged none.
+  never connected (`failed_connect`) or the provider answered `429`, `500`,
+  `503` or `529`. A timeout or a connection cut mid-response may have reached the
+  provider, which bills what it generated, so it is not retried and is charged.
+  Of the error statuses, only a `4xx` and `500`, `501`, `503`, `505`, `529` mean
+  the request was not served and is released; any other `5xx` (`502`, `504`,
+  `520`, `524`, `598`) may be a gateway or edge timeout after the provider ran
+  it, and is charged. Every `2xx` is charged. Requests carry
+  `connection: close`, because `httpc` re-sends a request by itself when a
+  reused connection drops after the provider received it. This amends ADR 0009,
+  which retried every transport error and 5xx and charged none.
 - A refused request gets `429` with `{"error": "spend limit exceeded", "limit":
   "key" | "daily" | "run" | "global"}` and a `spend_limit_exceeded` audit entry
   naming the limit and the run. A daily refusal carries `retry-after` with the
@@ -109,9 +124,10 @@ the request is forwarded and before the provider credential is resolved:
 - An operator can cap spend in money per key, per day, per run and in total, which
   is what budgets are usually set in, and concurrent requests cannot together run
   past a limit.
-- Admission under a limit serialises per key, or across the gateway when the
-  global limit is set: fine at an agent's request rate, a bottleneck at
-  thousands of requests per second.
+- Admission under a limit serialises per key, and across the whole gateway when
+  the global limit is set: fine at an agent's request rate, a bottleneck at
+  thousands of requests per second, and with a global limit one busy key can
+  push other keys' admission past the 2 s wait into `503`.
 - `connection: close` costs a TLS handshake per upstream request.
 - A limit is held at its worst case, which is large: a full context window. On a
   model at USD 2 per million input tokens with a 128 000-token window, each
@@ -121,7 +137,8 @@ the request is forwarded and before the provider credential is resolved:
   agent making one call at a time only meets this near the end of a limit.
 - A limit is never exceeded by the input a request sends. It can still be
   exceeded by a price table that is wrong: a rate or a context window below the
-  provider's.
+  provider's. A model with tiered prices (a higher rate above some input size)
+  must be priced at its highest tier.
 - A charged estimate after a timeout may be more or less than the provider
   bills; the ledger marks it with a `usage_estimated` audit entry.
 - The run ID is chosen by the client (ADR 0014). A per-run limit bounds an honest
@@ -136,4 +153,6 @@ the request is forwarded and before the provider credential is resolved:
 - Migrations: four columns and an index on keys and the ledger, the reservation
   table, and the backfill. The ledger index is built without `CONCURRENTLY`, and
   the backfill locks the ledger against writes until it commits; on a large
-  ledger, run them in a quiet window.
+  ledger, run them in a quiet window. A node still running the previous version
+  after the migration does not update the new counter, so stop old nodes before
+  the new version starts (a recreate rollout, not a rolling one).
