@@ -1,5 +1,5 @@
 # Build the prod release as a self-contained OCI image (deploy anywhere).
-FROM erlang:29 AS build
+FROM erlang:29@sha256:e5e4ee4c610cd1fa96eeaa1f907b92d2a1afb539bbcf269d9364f65efd6971eb AS build
 WORKDIR /src
 COPY rebar.config rebar.lock ./
 RUN rebar3 as prod compile
@@ -10,13 +10,18 @@ RUN rebar3 as prod release
 
 # Self-contained runtime (the release bundles ERTS). trixie-slim matches
 # erlang:29's Debian release so the bundled ERTS finds a compatible glibc.
-FROM debian:trixie-slim AS runtime
+FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS runtime
 RUN apt-get update \
     && apt-get install -y --no-install-recommends openssl libncurses6 ca-certificates \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --system --uid 10001 --no-create-home --shell /usr/sbin/nologin sekisho
 WORKDIR /app
 COPY --from=build /src/_build/prod/rel/sekisho ./
 COPY entrypoint.sh /app/entrypoint.sh
 RUN chmod +x /app/entrypoint.sh
+# The start script writes the configs it renders here, so the image runs with
+# a read-only root filesystem.
+ENV RELX_OUT_FILE_PATH=/tmp ERL_CRASH_DUMP=/tmp/erl_crash.dump
+USER 10001
 EXPOSE 8080
 ENTRYPOINT ["/app/entrypoint.sh"]
