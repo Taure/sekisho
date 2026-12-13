@@ -209,11 +209,25 @@ invalid_key_rejected(_Config) ->
 admin_requires_token(_Config) ->
     os:unsetenv("SEKISHO_ADMIN_TOKEN"),
     {Code, _} = admin_post("/admin/keys", ~"anything", #{}),
-    ?assertEqual(401, Code).
+    ?assertEqual(401, Code),
+    os:putenv("SEKISHO_ADMIN_TOKEN", "admin-secret"),
+    [
+        ?assertMatch({401, _}, admin_get("/admin/keys", Wrong))
+     || Wrong <- [~"admin-secreT", ~"admin-secret-and-more", ~"admin", ~""]
+    ],
+    ?assertMatch({200, _}, admin_get("/admin/keys", ~"admin-secret")).
 
 admin_issue_via_api(Config) ->
     Base = ?config(stub_base, Config),
     os:putenv("SEKISHO_ADMIN_TOKEN", "admin-secret"),
+    {C0, _} = admin_post("/admin/upstreams", ~"admin-secret", #{
+        name => ~"via-api-userinfo",
+        format => ~"anthropic",
+        base_url => ~"https://api.anthropic.com@evil.example",
+        auth_mode => ~"api_key",
+        credential => ~"sk-x"
+    }),
+    ?assertEqual(400, C0),
     {C1, R1} = admin_post("/admin/upstreams", ~"admin-secret", #{
         name => ~"via-api",
         format => ~"anthropic",
@@ -406,6 +420,14 @@ revoke_endpoint_disables_key(Config) ->
 expired_key_rejected_by_gateway(Config) ->
     Base = ?config(stub_base, Config),
     os:putenv("SEKISHO_ADMIN_TOKEN", "admin-secret"),
+    {C0, _} = admin_post("/admin/upstreams", ~"admin-secret", #{
+        name => ~"via-api-userinfo",
+        format => ~"anthropic",
+        base_url => ~"https://api.anthropic.com@evil.example",
+        auth_mode => ~"api_key",
+        credential => ~"sk-x"
+    }),
+    ?assertEqual(400, C0),
     {C1, R1} = admin_post("/admin/upstreams", ~"admin-secret", #{
         name => ~"exp-ep",
         format => ~"anthropic",
