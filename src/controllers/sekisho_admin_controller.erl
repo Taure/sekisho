@@ -30,6 +30,8 @@ create_upstream(Req) ->
         of
             {ok, Id} ->
                 {status, 201, jh(), j(#{id => Id})};
+            {error, invalid_base_url} ->
+                {status, 400, jh(), j(#{error => ~"base_url must be https with a host and no userinfo"})};
             {error, Reason} ->
                 ?LOG_ERROR(#{event => create_upstream_failed, reason => Reason}),
                 {status, 500, jh(), j(#{error => ~"internal error"})}

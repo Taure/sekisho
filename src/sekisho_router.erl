@@ -16,12 +16,6 @@ routes(_Environment) ->
                     methods => [get]
                 }},
                 {"/health", fun(_) -> {status, 200} end, #{methods => [get]}},
-                {"/anthropic/v1/messages", fun sekisho_anthropic_controller:messages/1, #{
-                    methods => [post]
-                }},
-                {"/openai/v1/chat/completions", fun sekisho_openai_controller:chat/1, #{
-                    methods => [post]
-                }},
                 {"/openai/v1/embeddings", fun sekisho_openai_controller:embeddings/1, #{
                     methods => [post]
                 }},
