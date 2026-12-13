@@ -82,7 +82,7 @@ rewrite_noop_test() ->
 
 usage_anthropic_test() ->
     ?assertEqual(
-        #{input => 11, output => 7, cache_creation => 0, cache_read => 0},
+        {ok, #{input => 11, output => 7, cache_creation => 0, cache_read => 0}},
         sekisho_gateway:usage(~"anthropic", chat, #{
             ~"usage" => #{~"input_tokens" => 11, ~"output_tokens" => 7}
         })
@@ -90,7 +90,7 @@ usage_anthropic_test() ->
 
 usage_anthropic_cached_test() ->
     ?assertEqual(
-        #{input => 11, output => 7, cache_creation => 30, cache_read => 120},
+        {ok, #{input => 11, output => 7, cache_creation => 30, cache_read => 120}},
         sekisho_gateway:usage(~"anthropic", chat, #{
             ~"usage" => #{
                 ~"input_tokens" => 11,
@@ -103,7 +103,7 @@ usage_anthropic_cached_test() ->
 
 usage_openai_test() ->
     ?assertEqual(
-        #{input => 13, output => 5, cache_creation => 0, cache_read => 0},
+        {ok, #{input => 13, output => 5, cache_creation => 0, cache_read => 0}},
         sekisho_gateway:usage(~"openai", chat, #{
             ~"usage" => #{~"prompt_tokens" => 13, ~"completion_tokens" => 5}
         })
@@ -112,24 +112,43 @@ usage_openai_test() ->
 usage_openai_embeddings_test() ->
     %% embeddings carry only prompt_tokens; output is 0
     ?assertEqual(
-        #{input => 9, output => 0, cache_creation => 0, cache_read => 0},
+        {ok, #{input => 9, output => 0, cache_creation => 0, cache_read => 0}},
         sekisho_gateway:usage(~"openai", embeddings, #{
             ~"usage" => #{~"prompt_tokens" => 9, ~"total_tokens" => 9}
         })
     ).
 
 usage_missing_test() ->
+    ?assertEqual(error, sekisho_gateway:usage(~"anthropic", chat, #{~"content" => []})).
+
+usage_not_count_test() ->
     ?assertEqual(
-        #{input => 0, output => 0, cache_creation => 0, cache_read => 0},
-        sekisho_gateway:usage(~"anthropic", chat, #{~"content" => []})
+        error,
+        sekisho_gateway:usage(~"openai", chat, #{
+            ~"usage" => #{~"prompt_tokens" => -1, ~"completion_tokens" => 5}
+        })
+    ),
+    ?assertEqual(
+        error,
+        sekisho_gateway:usage(~"openai", embeddings, #{~"usage" => #{~"prompt_tokens" => ~"9"}})
     ).
+
+usage_only_drops_arrays_and_floats_test() ->
+    Bin =
+        ~"{\"data\":[{\"embedding\":[0.1,0.2]}],\"x\":1.5,\"usage\":{\"prompt_tokens\":9}}\n",
+    ?assertEqual(
+        #{~"data" => [], ~"x" => 0, ~"usage" => #{~"prompt_tokens" => 9}},
+        sekisho_gateway:usage_only(Bin)
+    ),
+    ?assertError(_, sekisho_gateway:usage_only(~"{\"a\":1} trailing")),
+    ?assertError(_, sekisho_gateway:usage_only(~"data: x")).
 
 stream_usage_anthropic_cached_test() ->
     Body =
         ~"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":11,\"cache_creation_input_tokens\":30,\"cache_read_input_tokens\":120,\"output_tokens\":1}}}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":7}}\n\n",
     ?assertEqual(
         #{input => 11, output => 7, cache_creation => 30, cache_read => 120},
-        sekisho_gateway:stream_usage(~"anthropic", Body)
+        charged(~"anthropic", #{~"max_tokens" => 100}, Body)
     ).
 
 %% --- retryable (ADR 0009) ---
@@ -169,3 +188,131 @@ upstream_error_masked_when_enabled_test() ->
     after
         application:unset_env(sekisho, mask_upstream_errors)
     end.
+
+%% --- reason_tag ---
+
+reason_tag_test() ->
+    ?assertEqual(timeout, sekisho_gateway:reason_tag(timeout)),
+    ?assertEqual(badmatch, sekisho_gateway:reason_tag({badmatch, {more, ~"secret", #{}}})),
+    ?assertEqual(other, sekisho_gateway:reason_tag(~"Bearer sk-sekisho-x")),
+    ?assertEqual(other, sekisho_gateway:reason_tag({})),
+    ?assertEqual(other, sekisho_gateway:reason_tag([badarg])).
+
+%% --- streamed usage ---
+
+-define(START,
+    ~"data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":11,\"output_tokens\":1}}}\n\n"
+).
+-define(DELTA, ~"data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":7}}\n\n").
+-define(OPENAI_USAGE,
+    ~"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":13,\"completion_tokens\":5}}\n\n"
+).
+
+charged(Format, Body, Bin) ->
+    charged(Format, Body, Bin, sekisho_gateway:sse_new()).
+
+charged(Format, Body, Bin, Sse) ->
+    Est = iolist_size(json:encode(Body)) div 4,
+    sekisho_gateway:sse_usage(Format, Body, Est, sekisho_gateway:sse_scan(Format, Bin, Sse)).
+
+bytewise(_Format, <<>>, Sse) ->
+    Sse;
+bytewise(Format, <<Byte, Rest/binary>>, Sse) ->
+    bytewise(Format, Rest, sekisho_gateway:sse_scan(Format, <<Byte>>, Sse)).
+
+partial_anthropic_charges_max_tokens_test() ->
+    Usage = charged(~"anthropic", #{~"max_tokens" => 100}, ?START),
+    ?assertMatch(#{input := 11, output := 100}, Usage).
+
+partial_anthropic_reported_output_kept_test() ->
+    Usage = charged(~"anthropic", #{~"max_tokens" => 100}, <<?START/binary, ?DELTA/binary>>),
+    ?assertMatch(#{input := 11, output := 7}, Usage).
+
+anthropic_last_delta_wins_test() ->
+    Late = ~"data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":9}}\n\n",
+    Usage = charged(
+        ~"anthropic", #{~"max_tokens" => 100}, <<?START/binary, ?DELTA/binary, Late/binary>>
+    ),
+    ?assertMatch(#{input := 11, output := 9}, Usage).
+
+partial_nothing_seen_estimates_test() ->
+    Body = #{~"model" => ~"gemini", ~"messages" => [], ~"max_completion_tokens" => 50},
+    Usage = charged(~"openai", Body, <<>>),
+    ?assertEqual(iolist_size(json:encode(Body)) div 4, maps:get(input, Usage)),
+    ?assertEqual(50, maps:get(output, Usage)).
+
+partial_no_max_tokens_charges_default_test() ->
+    Acc = ~"data: {\"choices\":[{\"delta\":{\"content\":\"hello there\"}}]}\n\n",
+    ?assertEqual(4096, maps:get(output, charged(~"openai", #{~"model" => ~"gemini"}, Acc))).
+
+partial_no_max_tokens_uses_relayed_bytes_test() ->
+    Acc = binary:copy(~"data: {\"choices\":[{\"delta\":{\"content\":\"hello there\"}}]}\n\n", 1000),
+    Usage = charged(~"openai", #{~"model" => ~"gemini"}, Acc),
+    ?assertEqual(byte_size(Acc) div 4, maps:get(output, Usage)).
+
+partial_both_caps_charges_larger_test() ->
+    Body = #{~"max_tokens" => 100, ~"max_completion_tokens" => 300},
+    ?assertEqual(300, maps:get(output, charged(~"openai", Body, <<>>))),
+    Swapped = Body#{~"max_tokens" => 300, ~"max_completion_tokens" => 100},
+    ?assertEqual(300, maps:get(output, charged(~"openai", Swapped, <<>>))).
+
+partial_default_cap_configurable_test() ->
+    application:set_env(sekisho, default_max_output_tokens, 8000),
+    try
+        ?assertEqual(8000, maps:get(output, charged(~"openai", #{}, <<>>)))
+    after
+        application:unset_env(sekisho, default_max_output_tokens)
+    end.
+
+partial_openai_usage_reported_test() ->
+    Usage = charged(~"openai", #{~"max_tokens" => 100}, ?OPENAI_USAGE),
+    ?assertMatch(#{input := 13, output := 5}, Usage).
+
+n_multiplies_cap_test() ->
+    ?assertEqual(
+        400, maps:get(output, charged(~"openai", #{~"max_tokens" => 100, ~"n" => 4}, <<>>))
+    ),
+    ?assertEqual(4096 * 3, maps:get(output, charged(~"openai", #{~"n" => 3}, <<>>))).
+
+split_across_chunks_test() ->
+    Sse = bytewise(~"anthropic", <<?START/binary, ?DELTA/binary>>, sekisho_gateway:sse_new()),
+    ?assertMatch(
+        #{input := 11, output := 7}, charged(~"anthropic", #{~"max_tokens" => 100}, <<>>, Sse)
+    ).
+
+unterminated_last_line_read_test() ->
+    Bin = ~"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":13,\"completion_tokens\":5}}",
+    ?assertMatch(#{input := 13, output := 5}, charged(~"openai", #{~"max_tokens" => 100}, Bin)).
+
+null_usage_chunks_ignored_test() ->
+    Chunk =
+        ~"data: {\"choices\":[{\"delta\":{\"content\":\"x\"},\"logprobs\":{\"content\":[{\"logprob\":-0.5}]}}],\"usage\":null}\n\n",
+    Bin = <<Chunk/binary, ?OPENAI_USAGE/binary, Chunk/binary>>,
+    ?assertMatch(#{input := 13, output := 5}, charged(~"openai", #{~"max_tokens" => 100}, Bin)).
+
+long_line_skipped_test() ->
+    Pad = binary:copy(~"x", 1_100_000),
+    Fake =
+        <<"data: {\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1},\"p\":\"", Pad/binary,
+            "\"}\n\n">>,
+    ?assertMatch(#{output := 100}, charged(~"openai", #{~"max_tokens" => 100}, Fake)),
+    Sse = sekisho_gateway:sse_scan(~"openai", Fake, sekisho_gateway:sse_new()),
+    ?assertMatch(
+        #{input := 13, output := 5}, charged(~"openai", #{~"max_tokens" => 100}, ?OPENAI_USAGE, Sse)
+    ).
+
+long_line_across_chunks_skipped_test() ->
+    Head = <<"data: {\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1},\"p\":\"">>,
+    Sse0 = sekisho_gateway:sse_scan(~"openai", Head, sekisho_gateway:sse_new()),
+    Sse1 = sekisho_gateway:sse_scan(~"openai", binary:copy(~"x", 1_100_000), Sse0),
+    ?assertMatch(#{carry := skip}, Sse1),
+    Sse2 = sekisho_gateway:sse_scan(~"openai", ~"\"}\n\n", Sse1),
+    ?assertMatch(#{carry := <<>>}, Sse2),
+    ?assertMatch(
+        #{input := 13, output := 5},
+        charged(~"openai", #{~"max_tokens" => 100}, ?OPENAI_USAGE, Sse2)
+    ).
+
+negative_counters_ignored_test() ->
+    Bad = ~"data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":-7}}\n\n",
+    ?assertMatch(#{output := 100}, charged(~"anthropic", #{~"max_tokens" => 100}, Bad)).

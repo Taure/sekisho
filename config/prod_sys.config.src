@@ -16,7 +16,15 @@
         {use_stacktrace, false},
         {environment, prod},
         {cowboy_configuration, #{
-            port => ${PORT}
+            port => ${PORT},
+            middleware_handlers => [
+                sekisho_stream_handler,
+                nova_router,
+                nova_plugin_handler,
+                nova_security_handler,
+                nova_handler,
+                nova_plugin_handler
+            ]
         }},
         {dev_mode, false},
         {bootstrap_application, sekisho},

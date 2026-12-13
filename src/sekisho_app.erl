@@ -10,7 +10,6 @@ start(_StartType, _StartArgs) ->
     case db_tls(kura_repo:config(sekisho_repo)) of
         ok ->
             ok = run_migrations(),
-            _ = sekisho_gateway:register(),
             sekisho_sup:start_link();
         {error, _} = Err ->
             ?LOG_ERROR(#{event => db_ca_file_unusable, variable => ~"SEKISHO_DB_CA_FILE"}),
