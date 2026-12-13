@@ -17,8 +17,8 @@ start(_StartType, _StartArgs) ->
 
 %% Only the variable's name is logged: a proxy URL can carry a credential.
 start_with_proxy() ->
-    case sekisho_http:configure_proxy() of
-        ok ->
+    case sekisho_http:proxy_config() of
+        {ok, _} ->
             ok = run_migrations(),
             sekisho_sup:start_link();
         {error, {bad_proxy, Variable}} = Err ->

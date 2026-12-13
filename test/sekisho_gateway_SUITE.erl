@@ -50,6 +50,8 @@
     invalid_n_rejected/1,
     stream_not_boolean_rejected/1,
     upstream_call_goes_through_proxy/1,
+    ip_upstream_not_proxied/1,
+    proxy_survives_client_restart/1,
     vertex_model_in_path/1,
     steering_models_refused/1,
     body_model_names_accepted/1
@@ -112,6 +114,8 @@ all() ->
         invalid_n_rejected,
         stream_not_boolean_rejected,
         upstream_call_goes_through_proxy,
+        ip_upstream_not_proxied,
+        proxy_survives_client_restart,
         vertex_model_in_path,
         steering_models_refused,
         body_model_names_accepted
@@ -1309,24 +1313,8 @@ recv_until(Sock, End, Acc) ->
 %% upstream's host (ADR 0016). The fake proxy refuses the tunnel, so the client
 %% gets a 5xx, but the CONNECT line shows where the call went.
 upstream_call_goes_through_proxy(_Config) ->
-    Self = self(),
-    {ok, Listen} = gen_tcp:listen(0, [
-        binary, {active, false}, {reuseaddr, true}, {ip, {127, 0, 0, 1}}
-    ]),
-    {ok, Port} = inet:port(Listen),
-    Proxy = spawn_link(fun() -> fake_proxy(Listen, Self) end),
-    ok = gen_tcp:controlling_process(Listen, Proxy),
-    os:putenv("HTTPS_PROXY", "http://127.0.0.1:" ++ integer_to_list(Port)),
-    try
-        ok = sekisho_http:configure_proxy(),
-        {ok, UpId} = sekisho_upstreams:create(#{
-            name => ~"via-proxy",
-            format => ~"openai",
-            base_url => ~"https://upstream.example/v1",
-            auth_mode => ~"api_key",
-            credential => ~"sk-proxy"
-        }),
-        {ok, #{token := Token}} = sekisho_keys:issue(~"team-proxy", UpId, infinity),
+    with_fake_proxy(fun() ->
+        Token = proxied_key(~"via-proxy", ~"https://upstream.example/v1"),
         {Code, _} = post("/openai/v1/chat/completions", Token, #{
             ~"model" => ~"m", ~"messages" => []
         }),
@@ -1338,14 +1326,91 @@ upstream_call_goes_through_proxy(_Config) ->
                 ?assertEqual(nomatch, binary:match(Data, ~"sk-proxy"))
         after 5000 -> ct:fail(no_connect_seen)
         end
+    end).
+
+%% Without SNI the upstream's certificate would be checked against the proxy's
+%% address, so an IP-literal upstream is never sent through the proxy.
+ip_upstream_not_proxied(_Config) ->
+    with_fake_proxy(fun() ->
+        Token = proxied_key(~"via-proxy-ip", ~"https://203.0.113.9/v1"),
+        {Code, Body} = post("/openai/v1/chat/completions", Token, #{
+            ~"model" => ~"m", ~"messages" => []
+        }),
+        ?assertEqual({502, #{~"error" => ~"upstream error"}}, {Code, json:decode(Body)}),
+        receive
+            {connect, _} -> ct:fail(ip_upstream_proxied)
+        after 500 -> ok
+        end
+    end).
+
+%% The proxy belongs to sekisho's HTTP client: when its manager dies, the
+%% supervisor starts it again with the proxy, so calls never go out direct.
+proxy_survives_client_restart(_Config) ->
+    with_fake_proxy(fun() ->
+        Manager = persistent_term:get({sekisho_http, profile}),
+        exit(Manager, kill),
+        ok = await_restart(Manager, 50),
+        Token = proxied_key(~"via-proxy-restart", ~"https://upstream.example/v1"),
+        {Code, _} = post("/openai/v1/chat/completions", Token, #{
+            ~"model" => ~"m", ~"messages" => []
+        }),
+        ?assert(Code >= 500),
+        receive
+            {connect, Data} ->
+                ?assertMatch(
+                    [~"CONNECT upstream.example:443 HTTP/1.1" | _], binary:split(Data, ~"\r\n")
+                )
+        after 5000 -> ct:fail(no_connect_after_restart)
+        end
+    end).
+
+await_restart(_Old, 0) ->
+    {error, not_restarted};
+await_restart(Old, N) ->
+    case persistent_term:get({sekisho_http, profile}) of
+        Pid when Pid =/= Old -> ok;
+        _ ->
+            timer:sleep(20),
+            await_restart(Old, N - 1)
+    end.
+
+proxied_key(Name, BaseUrl) ->
+    {ok, UpId} = sekisho_upstreams:create(#{
+        name => Name,
+        format => ~"openai",
+        base_url => BaseUrl,
+        auth_mode => ~"api_key",
+        credential => ~"sk-proxy"
+    }),
+    {ok, #{token := Token}} = sekisho_keys:issue(<<Name/binary, "-team">>, UpId, infinity),
+    Token.
+
+%% Runs Fun with HTTPS_PROXY pointing at a fake proxy that reports what it
+%% receives and refuses every tunnel. sekisho's HTTP client is restarted so it
+%% reads the variable, and again afterwards without it.
+with_fake_proxy(Fun) ->
+    Self = self(),
+    {ok, Listen} = gen_tcp:listen(0, [
+        binary, {active, false}, {reuseaddr, true}, {ip, {127, 0, 0, 1}}
+    ]),
+    {ok, Port} = inet:port(Listen),
+    Proxy = spawn_link(fun() -> fake_proxy(Listen, Self) end),
+    ok = gen_tcp:controlling_process(Listen, Proxy),
+    os:putenv("HTTPS_PROXY", "http://127.0.0.1:" ++ integer_to_list(Port)),
+    try
+        ok = restart_http(),
+        Fun()
     after
         os:unsetenv("HTTPS_PROXY"),
-        %% httpc cannot unset a proxy; a fresh default profile has none.
-        ok = inets:stop(httpc, default),
-        {ok, _} = inets:start(httpc, [{profile, default}]),
+        ok = restart_http(),
         unlink(Proxy),
         exit(Proxy, kill)
     end.
+
+restart_http() ->
+    ok = supervisor:terminate_child(sekisho_sup, sekisho_http),
+    {ok, _} = supervisor:restart_child(sekisho_sup, sekisho_http),
+    ok.
 
 fake_proxy(Listen, Parent) ->
     case gen_tcp:accept(Listen, 10000) of

@@ -63,10 +63,44 @@ lowercase_fallback_test() ->
         opts(#{"HTTPS_PROXY" => "http://u:1", "https_proxy" => "http://l:2"})
     ).
 
-configure_proxy_refuses_test() ->
+proxy_config_refuses_test() ->
     os:putenv("HTTPS_PROXY", "http://user:secret@p:3128"),
     try
-        ?assertEqual({error, {bad_proxy, ~"HTTPS_PROXY"}}, sekisho_http:configure_proxy())
+        ?assertEqual({error, {bad_proxy, ~"HTTPS_PROXY"}}, sekisho_http:proxy_config())
     after
         os:unsetenv("HTTPS_PROXY")
     end.
+
+bad_no_proxy_test() ->
+    [
+        ?assertEqual(
+            {error, {bad_proxy, ~"NO_PROXY"}},
+            opts(#{"HTTPS_PROXY" => "http://p:3128", "NO_PROXY" => "localhost," ++ Bad})
+        )
+     || Bad <- ["*", "10.0.0.0/8", "host:443", ".", "..x", "a b"]
+    ].
+
+ipv6_proxy_refused_test() ->
+    ?assertEqual(
+        {error, {bad_proxy, ~"HTTPS_PROXY"}}, opts(#{"HTTPS_PROXY" => "http://[::1]:3128"})
+    ).
+
+%% Through a proxy only https to a DNS name is sent: without SNI the
+%% certificate would be checked against the proxy's address.
+routable_test() ->
+    Route = {proxied, ["10.43.0.1"]},
+    ?assert(sekisho_http:routable("https://api.mistral.ai/v1", Route)),
+    ?assert(sekisho_http:routable("HTTPS://api.mistral.ai/v1", Route)),
+    ?assert(sekisho_http:routable("https://10.43.0.1/v1", Route)),
+    [
+        ?assertNot(sekisho_http:routable(Url, Route))
+     || Url <- [
+            "https://203.0.113.9/v1",
+            "https://[2001:db8::1]/v1",
+            "https://api.openai.com./v1",
+            "http://api.mistral.ai/v1",
+            "https://10.43.0.12/v1",
+            "not a url"
+        ]
+    ],
+    ?assert(sekisho_http:routable("http://203.0.113.9/v1", direct)).
