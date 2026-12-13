@@ -111,6 +111,12 @@ tokens) in the release config; unpriced models record at cost 0 and are logged
 ]}
 ```
 
+To cap everything the gateway spends, set `{sekisho, [{spend_limit_micros, N}]}`
+in the same currency micros. Per-key limits are set when a key is issued (below).
+Whenever a spend limit applies, a model without a price is refused, so price
+every model you allow (or set a `default`). See
+[ADR 0015](docs/adr/0015-spend-limits.md).
+
 ## Configure providers + keys
 
 Upstreams (your real provider credentials, encrypted) and virtual keys are
@@ -131,7 +137,9 @@ curl -sX POST "$BASE/admin/upstreams" -H "authorization: Bearer $ADMIN" \
   -d '{"name":"embeddings","format":"openai","base_url":"https://api.openai.com/v1","auth_mode":"api_key","credential":"sk-..."}'
 
 # Mint a virtual key for a team/consumer (the token is returned once).
-# Optional: "require_run_id" (true refuses requests without x-sekisho-run-id, ADR 0014);
+# Optional: "cost_limit_micros", "daily_cost_limit_micros" (UTC day) and
+# "run_cost_limit_micros" (per x-sekisho-run-id) cap spend in currency micros (ADR 0015);
+# "require_run_id" (true refuses requests without x-sekisho-run-id, ADR 0014);
 # "expires_at" (ISO-8601 UTC) hard expiry; "rpm_limit"/"tpm_limit"
 # per-minute request/token caps (omit for unlimited).
 curl -sX POST "$BASE/admin/keys" -H "authorization: Bearer $ADMIN" \
