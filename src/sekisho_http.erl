@@ -96,7 +96,10 @@ request({Url, _, _, _} = Request, HttpOpts, Opts) ->
             try
                 httpc:request(post, Request, HttpOpts, Opts, profile())
             catch
-                exit:_ -> {error, http_client_unavailable}
+                %% Only a manager that was not running proves nothing was sent:
+                %% one killed mid-call may leave the request's handler running.
+                exit:{noproc, _} -> {error, http_client_unavailable};
+                exit:_ -> {error, http_client_failed}
             end;
         false ->
             {error, untunnelable_host}

@@ -10,7 +10,9 @@ counters are 0 for providers that do not report them. The budget is charged the
 sum of all four - cached tokens are billed tokens.
 """.
 
--export([record/3, with_run_id/2]).
+-export([audit/1, record/3, with_run_id/2]).
+
+-include_lib("kernel/include/logger.hrl").
 
 -export_type([usage/0]).
 
@@ -41,7 +43,7 @@ record(#{id := KeyId, team := Team} = Key, Model, Usage) ->
     %% records committed usage - and the hash chain stays a single total order.
     case Result of
         {charged, CostMicros} ->
-            _ = sekisho_audit:write(#{
+            ok = audit(#{
                 event => ~"request",
                 virtual_key_id => KeyId,
                 team => Team,
@@ -131,3 +133,22 @@ charge(expired, Key, Usage, Priced) ->
 
 floored(Key, #{estimated := true}, Priced) -> max(Priced, maps:get(spend_held_micros, Key, 0));
 floored(_Key, _Usage, Priced) -> Priced.
+
+-doc """
+Write an audit entry for a charge that has committed. A failure is logged, not
+raised: the charge stands either way.
+""".
+-spec audit(map()) -> ok.
+audit(#{event := Event, virtual_key_id := KeyId} = Entry) ->
+    try sekisho_audit:write(Entry) of
+        _ -> ok
+    catch
+        Class:_ ->
+            ?LOG_ERROR(#{
+                event => audit_write_failed,
+                audit_event => Event,
+                virtual_key_id => KeyId,
+                class => Class
+            }),
+            ok
+    end.

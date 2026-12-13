@@ -231,7 +231,35 @@ charged(Format, Body, Bin) ->
 
 charged(Format, Body, Bin, Sse) ->
     Est = iolist_size(json:encode(Body)) div 4,
-    sekisho_gateway:sse_usage(Format, Body, Est, sekisho_gateway:sse_scan(Format, Bin, Sse)).
+    Scanned = sekisho_gateway:sse_scan(Format, Bin, Sse),
+    sekisho_gateway:sse_usage(Format, Body, Est, Scanned#{finished => true}).
+
+%% A stream cut short, even after it reported both counters, may have been
+%% billed for more than they say.
+stream_usage_unfinished_estimated_test() ->
+    Body =
+        ~"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":11,\"output_tokens\":1}}}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":7}}\n\n",
+    Sse = sekisho_gateway:sse_scan(~"anthropic", Body, sekisho_gateway:sse_new()),
+    ?assertMatch(
+        #{input := 11, output := 7, estimated := true},
+        sekisho_gateway:sse_usage(~"anthropic", #{~"max_tokens" => 100}, 3, Sse)
+    ).
+
+unsent_test() ->
+    [
+        ?assert(sekisho_gateway:unsent(R))
+     || R <- [
+            {failed_connect, []},
+            {could_not_establish_ssl_tunnel, {"HTTP/1.1", 503, "Service Unavailable"}},
+            untunnelable_host,
+            http_client_unavailable
+        ]
+    ],
+    [
+        ?assertNot(sekisho_gateway:unsent(R))
+     || R <- [timeout, http_client_failed, socket_closed_remotely]
+    ],
+    ?assertNot(sekisho_gateway:retryable({error, http_client_failed})).
 
 bytewise(_Format, <<>>, Sse) ->
     Sse;

@@ -96,39 +96,34 @@ reserve(Key, Model, WorstCase) ->
                     end)
                 of
                     {reserved, Outcome, Expired} ->
+                        Held = held(Outcome),
                         ok = expired(Expired),
-                        Outcome;
+                        Held;
                     {error, _} = Err ->
                         Err
                 catch
                     Class:Reason -> {error, {Class, reason(Reason)}}
                 end,
-            held(Result)
+            Result
     end.
 
-%% Written after the charge commits, as `sekisho_ledger:record/3` does.
+%% Written after the charge commits, as `sekisho_ledger:record/3` does. The
+%% charge stands even if its audit entry cannot be written; the log keeps it.
 expired(Rows) ->
-    _ = [
-        begin
-            ?LOG_WARNING(#{event => spend_reservation_expired, virtual_key_id => KeyId}),
-            sekisho_audit:write(#{
-                event => ~"spend_reservation_expired",
-                virtual_key_id => KeyId,
-                team => Team,
-                model => Model,
-                detail => sekisho_ledger:with_run_id(#{run_id => RunId}, #{cost_micros => Cost})
-            })
-        end
-     || #{
-            virtual_key_id := KeyId,
-            team := Team,
-            model := Model,
-            cost_micros := Cost,
-            run_id := RunId
-        } <-
-            Rows
-    ],
+    _ = [audit_expired(Row) || Row <- Rows],
     ok.
+
+audit_expired(#{
+    virtual_key_id := KeyId, team := Team, model := Model, cost_micros := Cost, run_id := RunId
+}) ->
+    ?LOG_WARNING(#{event => spend_reservation_expired, virtual_key_id => KeyId, cost_micros => Cost}),
+    sekisho_ledger:audit(#{
+        event => ~"spend_reservation_expired",
+        virtual_key_id => KeyId,
+        team => Team,
+        model => Model,
+        detail => sekisho_ledger:with_run_id(#{run_id => RunId}, #{cost_micros => Cost})
+    }).
 
 held({ok, #{spend_reservation := Id} = Held}) ->
     Owner = self(),

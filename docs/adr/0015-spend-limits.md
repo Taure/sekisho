@@ -56,8 +56,9 @@ the request is forwarded and before the provider credential is resolved:
   pass a limit: always the key's lock, taken after the whole gateway's lock when
   the global limit is set. A request that waits more than 2 s gets `503`.
 - **Unknown outcomes are charged the hold.** When the provider's usage is not
-  known (a stream cut before it reported usage, a timeout, a body that cannot be
-  read), the request is charged at least what it held, the bound on what the
+  known (a stream that did not finish, even if it reported counters along the
+  way; a timeout; a body that cannot be read), the request is charged at least
+  what it held, the bound on what the
   provider can bill, not an estimate from its size. If its reservation expired
   first, and was charged then, only any difference is charged.
 - **Renewal and expiry.** While the request process lives, a holder process
@@ -93,8 +94,10 @@ the request is forwarded and before the provider credential is resolved:
 
   Keys without a limit keep ADR 0008's behaviour.
 - **Errors may cost money.** A request that never left sekisho (no connection,
-  an upstream the proxy cannot carry safely, the HTTP client restarting; ADR
-  0016) is released. A non-streaming request is retried only when it never
+  a proxy that refused the `CONNECT`, an upstream the proxy cannot carry safely,
+  an HTTP client that was not running; ADR 0016) is released. An HTTP client
+  that exits during the call may already have sent the request, so it is
+  charged and not retried. A non-streaming request is retried only when it never
   connected or the provider answered `429`, `500`, `503` or `529`. A timeout or a connection cut mid-response may have reached the
   provider, which bills what it generated, so it is not retried and is charged.
   Of the error statuses, only a `4xx` and `500`, `501`, `503`, `505`, `529` mean
@@ -140,8 +143,13 @@ the request is forwarded and before the provider credential is resolved:
   exceeded by a price table that is wrong: a rate or a context window below the
   provider's. A model with tiered prices (a higher rate above some input size)
   must be priced at its highest tier.
-- A charged estimate after a timeout may be more or less than the provider
-  bills; the ledger marks it with a `usage_estimated` audit entry.
+- Under a limit, an unknown outcome is charged at least its hold, usually more
+  than the provider bills: a client that abandons streams pays for the whole
+  window each time. Without a limit, a charged estimate may be more or less than
+  the provider bills. Either way the ledger marks it with a `usage_estimated`
+  audit entry.
+- If the audit entry for a charge cannot be written, the charge stands and an
+  `audit_write_failed` error is logged with the key and event.
 - The run ID is chosen by the client (ADR 0014). A per-run limit bounds an honest
   client's runs; a key holder can start new run IDs and is then bounded by the
   key's daily and lifetime limits.

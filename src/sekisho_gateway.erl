@@ -16,7 +16,7 @@ See ADR 0012.
 
 -export([forward/3, stream/4]).
 %% Pure helpers, exported for unit tests.
--export([limited_request/4, unserved/1]).
+-export([limited_request/4, unserved/1, unsent/1]).
 -export([key_from_headers/1, run_id/2, target_url/6, rewrite_body/4, usage/3, usage_only/1]).
 -export([sse_new/0, sse_scan/3, sse_usage/4, reason_tag/1, streamed/0]).
 -export([valid_model/3]).
@@ -525,6 +525,8 @@ failed(Key, Model, Estimate, Reason) ->
 %% Errors raised before any byte reached the provider: no connection, an
 %% upstream the proxy cannot carry safely, or the HTTP client restarting (ADR 0016).
 unsent({failed_connect, _}) -> true;
+%% The proxy refused the CONNECT, so the request itself was never sent.
+unsent({could_not_establish_ssl_tunnel, _}) -> true;
 unsent(untunnelable_host) -> true;
 unsent(http_client_unavailable) -> true;
 unsent(_Reason) -> false.
@@ -708,7 +710,7 @@ relay(ReqId, Req, #{format := Format} = Spec, Sse) ->
         {http, {ReqId, stream_end, _Hdrs}} ->
             %% Account before fin, so usage is durable before the client sees the
             %% stream complete.
-            settle(Spec, Sse),
+            settle(Spec, Sse#{finished => true}),
             ok = cowboy_req:stream_body(<<>>, fin, Req),
             Req;
         {http, {ReqId, {error, Reason}}} ->
@@ -1007,7 +1009,8 @@ usage_only(Bin) ->
         input => {non_neg_integer(), non_neg_integer(), non_neg_integer()},
         output => non_neg_integer()
     },
-    bytes := non_neg_integer()
+    bytes := non_neg_integer(),
+    finished => true
 }.
 
 -doc """
@@ -1084,7 +1087,7 @@ that hides its usage or is abandoned must never be cheaper than one that
 reports it.
 """.
 -spec sse_usage(binary(), map(), non_neg_integer(), sse()) -> sekisho_ledger:usage().
-sse_usage(Format, Body, InputEstimate, #{carry := Carry, seen := Seen0, bytes := Bytes}) ->
+sse_usage(Format, Body, InputEstimate, #{carry := Carry, seen := Seen0, bytes := Bytes} = Sse) ->
     Seen =
         case Carry of
             skip -> Seen0;
@@ -1096,7 +1099,10 @@ sse_usage(Format, Body, InputEstimate, #{carry := Carry, seen := Seen0, bytes :=
         output => maps:get(output, Seen, max_output(Body, Bytes)),
         cache_creation => Cc,
         cache_read => Cr,
-        estimated => not (is_map_key(input, Seen) andalso is_map_key(output, Seen))
+        %% Counters from a stream that did not finish may be partial.
+        estimated =>
+            not (is_map_key(finished, Sse) andalso is_map_key(input, Seen) andalso
+                is_map_key(output, Seen))
     }.
 
 max_output(Body, Bytes) ->
