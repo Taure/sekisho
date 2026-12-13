@@ -30,7 +30,7 @@ fetch_token(Sa) ->
     ]),
     Request = {TokenUri, [], "application/x-www-form-urlencoded", Form},
     HttpOpts = [{timeout, ?TIMEOUT}, {ssl, sekisho_http:ssl_opts()}],
-    case httpc:request(post, Request, HttpOpts, [{body_format, binary}]) of
+    case sekisho_http:request(Request, HttpOpts, [{body_format, binary}]) of
         {ok, {{_, 200, _}, _Hdrs, Body}} ->
             #{~"access_token" := Token, ~"expires_in" := ExpiresIn} = json:decode(Body),
             {ok, Token, erlang:system_time(second) + ExpiresIn};

@@ -30,6 +30,8 @@ create_upstream(Req) ->
         of
             {ok, Id} ->
                 {status, 201, jh(), j(#{id => Id})};
+            {error, invalid_base_url} ->
+                {status, 400, jh(), j(#{error => ~"base_url must be https with a host and no userinfo"})};
             {error, Reason} ->
                 ?LOG_ERROR(#{event => create_upstream_failed, reason => Reason}),
                 {status, 500, jh(), j(#{error => ~"internal error"})}
@@ -84,7 +86,12 @@ do_revoke(Id) ->
 
 limit_opts(Body) ->
     L0 = limit_opt(#{}, rpm_limit, maps:get(~"rpm_limit", Body, null)),
-    limit_opt(L0, tpm_limit, maps:get(~"tpm_limit", Body, null)).
+    L1 = limit_opt(L0, tpm_limit, maps:get(~"tpm_limit", Body, null)),
+    case maps:get(~"require_run_id", Body, null) of
+        null -> L1;
+        Flag when is_boolean(Flag) -> L1#{require_run_id => Flag};
+        _ -> error(bad_require_run_id)
+    end.
 
 limit_opt(Opts, _Field, null) -> Opts;
 limit_opt(Opts, Field, N) when is_integer(N), N >= 0 -> Opts#{Field => N};

@@ -5,7 +5,7 @@
 
 -include_lib("kura/include/kura.hrl").
 
--export([table/0, fields/0]).
+-export([table/0, fields/0, indexes/0]).
 
 table() -> ~"sekisho_usage_ledger".
 
@@ -22,5 +22,11 @@ fields() ->
         #kura_field{name = cache_read_tokens, type = bigint, nullable = false, default = 0},
         %% Computed cost in micros (millionths of a currency unit) at request time.
         #kura_field{name = cost_micros, type = bigint, nullable = false, default = 0},
+        %% The run this request belongs to (`x-sekisho-run-id`), when sent.
+        #kura_field{name = run_id, type = string, nullable = true},
         #kura_field{name = inserted_at, type = utc_datetime, nullable = false}
     ].
+
+%% `GET /admin/usage?run_id=` and per-run reconstruction (ADR 0014).
+indexes() ->
+    [{[run_id], #{}}].

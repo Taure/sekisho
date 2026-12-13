@@ -12,6 +12,7 @@ docker build -t sekisho .
 docker run -p 8080:8080 \
   -e SEKISHO_DB=sekisho -e SEKISHO_DB_HOST=... -e SEKISHO_DB_PORT=5432 \
   -e SEKISHO_DB_USER=... -e SEKISHO_DB_PASSWORD=... \
+  -e SEKISHO_DB_CA_FILE=/certs/db-ca.pem -v /path/to/certs:/certs:ro \
   -e SEKISHO_MASTER_KEY=... -e SEKISHO_ADMIN_TOKEN=... \
   sekisho
 ```
@@ -20,14 +21,83 @@ docker run -p 8080:8080 \
 | --- | --- | --- |
 | `SEKISHO_DB`, `SEKISHO_DB_HOST`, `SEKISHO_DB_PORT`, `SEKISHO_DB_USER`, `SEKISHO_DB_PASSWORD` | yes | Postgres connection. The password is read from the environment on each connection attempt, never written into `sys.config`. |
 | `SEKISHO_MASTER_KEY` | yes | 32-byte hex (or base64); encrypts provider creds at rest. Generate once, keep it. |
+| `SEKISHO_DB_CA_FILE` | yes | PEM file of the CA that signed the Postgres server certificate. |
 | `SEKISHO_ADMIN_TOKEN` | yes | bearer token guarding `/admin/*`. |
 | `PORT` | no | listener port (default 8080). |
+| `HTTPS_PROXY`, `NO_PROXY` | no | send upstream calls through an HTTP proxy, `http://host:port` without credentials. `NO_PROXY` takes host names, `.domain` and IP addresses; CIDR ranges and `*` are refused. A malformed value refuses to boot. Through a proxy, upstreams must be host names. `HTTP_PROXY` is not read ([ADR 0016](docs/adr/0016-outbound-proxy.md)). |
 
 The schema is created at boot (`kura_migrator:migrate/1`). Check `GET /health`.
+
+The release connects to Postgres over TLS only, verifying the server certificate
+against `SEKISHO_DB_CA_FILE` and the host name against `SEKISHO_DB_HOST`, and
+authenticates with SCRAM-SHA-256 bound to the TLS channel (`channel_binding =>
+require`, `auth => [scram_sha_256]`). The server needs TLS enabled and the role's
+password stored as SCRAM (`password_encryption = scram-sha-256`, the default
+since Postgres 14), with `hostssl ... scram-sha-256` in `pg_hba.conf`. A server
+that offers MD5, a cleartext password or no TLS is refused. See
+[ADR 0013](docs/adr/0013-db-tls-and-credential-binding.md).
+
+The release refuses to start, before it runs migrations, when
+`SEKISHO_DB_CA_FILE` is empty or does not name a readable, non-empty file; the
+log names the variable. The database pool is started earlier than that check,
+but with TLS on and an unusable CA file it cannot connect, so nothing reaches
+the database before the release stops.
+
+### Upgrading from a release before credential binding
+
+Provider credentials are now encrypted bound to their upstream row. Rows written
+by an older release stay unusable (`credential_unbound`, logged per request)
+until the operator rebinds them, on the running node, in three steps.
+
+1. Dry run. It lists every unbound row and changes nothing:
+
+   ```bash
+   bin/sekisho eval 'sekisho_upstreams:rebind_credentials().'
+   ```
+
+   It answers `{ok, [#{id, name, base_url, host, base_url_ok, format, auth_mode}]}`.
+   `host` is where the credential would be sent, as parsed from `base_url`;
+   check it against the provider you configured. A row with
+   `base_url_ok => false` (not `https`, userinfo, or no host) is always refused. A row you do not recognise,
+   or one pointing somewhere unexpected, may have been written by someone with
+   database access: delete it and re-create the upstream instead.
+
+2. Approve. Pass each id you checked with the `base_url` you checked:
+
+   ```bash
+   bin/sekisho eval 'sekisho_upstreams:rebind_credentials(#{<<"ID">> => <<"https://api.anthropic.com">>}).'
+   ```
+
+   It answers `{ok, #{rebound => [Id], refused => [Id]}}`. A row is refused, and
+   left unbound, if its `base_url` is not the approved one, is not a safe
+   target (see `base_url_ok`), or if the row changed
+   since it was read. Run the dry run again to see what is left.
+
+3. Retire. Once the dry run lists nothing, set
+   `{sekisho, [{legacy_credentials, retired}]}` in the release config and
+   restart. From then on a credential encrypted the old way never decrypts, so
+   a legacy ciphertext written back into the database cannot be rebound.
 
 Non-2xx upstream bodies pass through to the client by default. To mask them with
 a generic body (status preserved), set `{sekisho, [{mask_upstream_errors, true}]}`
 in the release config.
+
+Request bodies on the gateway lanes are capped at 32 MiB; a larger body gets a
+413 before it is buffered. Change the cap with
+`{sekisho, [{max_body_bytes, Bytes}]}`. The whole body must arrive within 30 s,
+however slowly it trickles in, or the request gets a 408; change it with
+`{sekisho, [{body_timeout_ms, Ms}]}`.
+
+An OpenAI-format chat request that sets neither `max_completion_tokens` nor
+`max_tokens` is sent upstream with `max_completion_tokens` set to 4096, so a
+stream the client abandons can be charged that cap. Change it with
+`{sekisho, [{default_max_output_tokens, N}]}`. See
+[ADR 0012](docs/adr/0012-chat-lanes-plain-cowboy-handler.md).
+
+The two chat lanes are served by a Cowboy middleware listed in
+`cowboy_configuration`'s `middleware_handlers` in `sys.config`. A custom
+`sys.config` must keep that list, `sekisho_stream_handler` first, or
+`/anthropic/v1/messages` and `/openai/v1/chat/completions` answer 404.
 
 To record per-request cost, set a per-model price table (micros per one million
 tokens) in the release config; unpriced models record at cost 0 and are logged
@@ -62,7 +132,8 @@ curl -sX POST "$BASE/admin/upstreams" -H "authorization: Bearer $ADMIN" \
   -d '{"name":"embeddings","format":"openai","base_url":"https://api.openai.com/v1","auth_mode":"api_key","credential":"sk-..."}'
 
 # Mint a virtual key for a team/consumer (the token is returned once).
-# Optional: "expires_at" (ISO-8601 UTC) hard expiry; "rpm_limit"/"tpm_limit"
+# Optional: "require_run_id" (true refuses requests without x-sekisho-run-id, ADR 0014);
+# "expires_at" (ISO-8601 UTC) hard expiry; "rpm_limit"/"tpm_limit"
 # per-minute request/token caps (omit for unlimited).
 curl -sX POST "$BASE/admin/keys" -H "authorization: Bearer $ADMIN" \
   -d '{"team":"my-app","upstream_id":"<upstream-id>","budget_tokens":2000000,"expires_at":"2026-12-31T23:59:59Z","rpm_limit":60,"tpm_limit":200000}'
@@ -71,9 +142,29 @@ curl -sX POST "$BASE/admin/keys" -H "authorization: Bearer $ADMIN" \
 curl -sX POST "$BASE/admin/keys/<key-id>/revoke" -H "authorization: Bearer $ADMIN"
 ```
 
+A `base_url` must be `https` with a host and no userinfo; plain `http` is
+accepted only to a loopback host (`localhost`, `127.0.0.0/8`), for a model
+server on the same machine. The host must be plain letters, digits, dots,
+colons and hyphens, with no percent-encoding. Anything else is refused with a
+400, so neither `https://api.anthropic.com@evil.example` (whose host is
+`evil.example`) nor `https://%65vil.example` can be registered. Any provider host is accepted: there is no allowlist.
+
 Consumers then call `POST /anthropic/v1/messages`, `POST /openai/v1/chat/completions`,
 or `POST /openai/v1/embeddings` with the virtual key as `authorization: Bearer ...`
-or `x-api-key: ...`.
+or `x-api-key: ...`. To attribute calls to a run, add `x-sekisho-run-id: <run>`
+(1-128 of `A-Z a-z 0-9 . _ : -`); it is stored on the ledger row and the audit
+entry, and `GET /admin/usage?run_id=<run>` lists a run's calls (ADR 0014).
+
+Every request needs a `model` string, or it gets `400 {"error":"invalid model"}`
+before anything is sent upstream:
+
+- Claude on Vertex (`format` `anthropic`, `auth_mode` `gcp_oauth`) puts the model
+  in the URL, so it must be 1 to 128 characters from `A-Z a-z 0-9 . _ @ -`, such
+  as `claude-sonnet-4-5@20250929`. A `/`, `?`, `#`, `%`, `:` or space is refused,
+  and no GCP token is minted for the request.
+- Every other upstream sends the model in the JSON body only, so it may be 1 to
+  255 bytes of printable ASCII (`0x21` to `0x7E`, no spaces), such as
+  `google/gemini-2.0-flash-001` or `ft:gpt-4o-mini-2024-07-18:org:custom:abc123`.
 
 ## Reporting (compliance evidence)
 

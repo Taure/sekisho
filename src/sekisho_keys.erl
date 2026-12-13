@@ -26,6 +26,7 @@ issue(Team, UpstreamId, Budget) ->
 -doc """
 As `issue/3`, with options. `expires_at` (a `calendar:datetime()` in UTC) sets a
 hard expiry, after which the key fails verification; absent means never expires.
+`require_run_id => true` refuses requests that do not name their run (ADR 0014).
 """.
 -spec issue(binary(), binary(), non_neg_integer() | infinity, map()) ->
     {ok, #{id := binary(), token := binary()}} | {error, term()}.
@@ -59,6 +60,7 @@ issue(Team, UpstreamId, Budget, Opts) when is_binary(Team), is_binary(UpstreamId
         expires_at,
         rpm_limit,
         tpm_limit,
+        require_run_id,
         inserted_at,
         updated_at
     ]),
@@ -168,7 +170,10 @@ maybe_expiry(Base, _Opts) ->
 
 maybe_limits(Base0, Opts) ->
     Base1 = maybe_limit(Base0, rpm_limit, maps:get(rpm_limit, Opts, undefined)),
-    maybe_limit(Base1, tpm_limit, maps:get(tpm_limit, Opts, undefined)).
+    Base2 = maybe_limit(Base1, tpm_limit, maps:get(tpm_limit, Opts, undefined)),
+    case maps:get(require_run_id, Opts, false) of
+        Flag when is_boolean(Flag) -> Base2#{require_run_id => Flag}
+    end.
 
 maybe_limit(Base, _Field, undefined) -> Base;
 maybe_limit(Base, Field, N) when is_integer(N), N >= 0 -> Base#{Field => N}.

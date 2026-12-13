@@ -17,7 +17,15 @@
         {use_stacktrace, true},
         {dev_mode, true},
         {cowboy_configuration, #{
-            port => 8080
+            port => 8080,
+            middleware_handlers => [
+                sekisho_stream_handler,
+                nova_router,
+                nova_plugin_handler,
+                nova_security_handler,
+                nova_handler,
+                nova_plugin_handler
+            ]
         }},
         {bootstrap_application, sekisho},
         {json_lib, json}

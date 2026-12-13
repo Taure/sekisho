@@ -4,11 +4,27 @@
 -include_lib("kernel/include/logger.hrl").
 
 -export([start/2, stop/1]).
+-export([db_tls/1]).
 
 start(_StartType, _StartArgs) ->
-    ok = run_migrations(),
-    _ = sekisho_gateway:register(),
-    sekisho_sup:start_link().
+    case db_tls(kura_repo:config(sekisho_repo)) of
+        ok ->
+            start_with_proxy();
+        {error, _} = Err ->
+            ?LOG_ERROR(#{event => db_ca_file_unusable, variable => ~"SEKISHO_DB_CA_FILE"}),
+            Err
+    end.
+
+%% Only the variable's name is logged: a proxy URL can carry a credential.
+start_with_proxy() ->
+    case sekisho_http:proxy_config() of
+        {ok, _} ->
+            ok = run_migrations(),
+            sekisho_sup:start_link();
+        {error, {bad_proxy, Variable}} = Err ->
+            ?LOG_ERROR(#{event => proxy_unusable, variable => Variable}),
+            Err
+    end.
 
 stop(_State) ->
     ok.
@@ -23,3 +39,25 @@ run_migrations() ->
             ?LOG_ERROR(#{event => migration_failed, reason => Reason})
     end,
     ok.
+
+-doc """
+Refuse to boot with Postgres TLS on and a CA file that is unset, empty or
+unreadable, before migrations run.
+""".
+-spec db_tls(map()) -> ok | {error, {db_ca_file, empty | unreadable}}.
+db_tls(#{ssl := true, ssl_options := Opts}) when is_list(Opts) ->
+    case lists:keyfind(cacertfile, 1, Opts) of
+        {cacertfile, Path} -> ca_file(Path);
+        false -> ok
+    end;
+db_tls(_Repo) ->
+    ok.
+
+ca_file(Path) when Path =:= ""; Path =:= <<>> ->
+    {error, {db_ca_file, empty}};
+ca_file(Path) ->
+    case file:read_file(Path) of
+        {ok, <<_, _/binary>>} -> ok;
+        {ok, <<>>} -> {error, {db_ca_file, empty}};
+        {error, _} -> {error, {db_ca_file, unreadable}}
+    end.
