@@ -408,15 +408,22 @@ run_id_required_by_run_limit_test() ->
 
 limited_request_test() ->
     Prev = application:get_env(sekisho, pricing),
-    application:set_env(sekisho, pricing, #{~"m" => #{input => 1, output => 1}}),
+    application:set_env(sekisho, pricing, #{
+        ~"m" => #{input => 1, output => 1, cache_creation => 1, cache_read => 1},
+        ~"half" => #{input => 1, output => 1}
+    }),
     try
         Ok = #{~"max_tokens" => 10},
-        ?assertEqual(ok, sekisho_gateway:limited_request(~"m", Ok)),
-        ?assertEqual(ok, sekisho_gateway:limited_request(~"m", #{})),
-        ?assertMatch({refuse, ~"model_unpriced", _}, sekisho_gateway:limited_request(~"x", Ok)),
+        ?assertEqual(ok, sekisho_gateway:limited_request(~"anthropic", chat, ~"m", Ok)),
+        ?assertEqual(ok, sekisho_gateway:limited_request(~"anthropic", chat, ~"m", #{})),
+        ?assertMatch(
+            {refuse, ~"model_unpriced", _},
+            sekisho_gateway:limited_request(~"anthropic", chat, ~"x", Ok)
+        ),
         [
             ?assertMatch(
-                {refuse, ~"spend_request_refused", _}, sekisho_gateway:limited_request(~"m", B)
+                {refuse, ~"spend_request_refused", _},
+                sekisho_gateway:limited_request(~"anthropic", chat, ~"m", B)
             )
          || B <- [
                 #{~"max_tokens" => 0},
@@ -431,9 +438,33 @@ limited_request_test() ->
         ],
         ?assertEqual(
             ok,
-            sekisho_gateway:limited_request(~"m", #{
+            sekisho_gateway:limited_request(~"anthropic", chat, ~"m", #{
                 ~"tools" => [#{~"type" => ~"function"}, #{~"type" => ~"custom"}, #{~"name" => ~"t"}]
             })
+        ),
+        ?assertMatch(
+            {refuse, ~"model_unpriced", _},
+            sekisho_gateway:limited_request(~"anthropic", chat, ~"half", Ok)
+        ),
+        ?assertMatch(
+            {refuse, ~"spend_request_refused", _},
+            sekisho_gateway:limited_request(~"openai", chat, ~"m", #{
+                ~"tools" => [#{~"name" => ~"t"}]
+            })
+        ),
+        ?assertMatch(
+            {refuse, ~"spend_request_refused", _},
+            sekisho_gateway:limited_request(~"openai", chat, ~"m", #{~"service_tier" => ~"priority"})
+        ),
+        ?assertEqual(
+            ok,
+            sekisho_gateway:limited_request(~"openai", embeddings, ~"m", #{
+                ~"input" => ~"x", ~"dimensions" => 8
+            })
+        ),
+        ?assertMatch(
+            {refuse, ~"spend_request_refused", _},
+            sekisho_gateway:limited_request(~"openai", embeddings, ~"m", #{~"messages" => []})
         )
     after
         case Prev of

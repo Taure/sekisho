@@ -67,6 +67,9 @@
     spend_default_price_not_enough/1,
     spend_invalid_global_fails_closed/1,
     spend_check_failure_refuses/1,
+    spend_expired_reservation_charged/1,
+    spend_unknown_field_refused/1,
+    spend_gateway_timeout_charged/1,
     vertex_model_in_path/1,
     steering_models_refused/1,
     body_model_names_accepted/1
@@ -146,6 +149,9 @@ all() ->
         spend_default_price_not_enough,
         spend_invalid_global_fails_closed,
         spend_check_failure_refuses,
+        spend_expired_reservation_charged,
+        spend_unknown_field_refused,
+        spend_gateway_timeout_charged,
         vertex_model_in_path,
         steering_models_refused,
         body_model_names_accepted
@@ -158,7 +164,7 @@ init_per_suite(Config) ->
     %% Start each run from a clean ledger/audit so chain verification and the
     %% no-body scan are deterministic regardless of prior runs.
     {ok, _} = sekisho_repo:query(
-        ~"TRUNCATE sekisho_audit_log, sekisho_usage_ledger, sekisho_virtual_keys, sekisho_upstreams",
+        ~"TRUNCATE sekisho_audit_log, sekisho_usage_ledger, sekisho_virtual_keys, sekisho_upstreams, sekisho_spend_reservations",
         []
     ),
     %% Reset the audit chain writer so its in-memory head matches the now-empty
@@ -678,7 +684,7 @@ spend_concurrent_requests_held(Config) ->
         UpId = stub_upstream(Config, ~"spend-conc"),
         {ok, #{id := KeyId, token := Token}} =
             sekisho_keys:issue(~"team-spend", UpId, infinity, #{cost_limit_micros => 30_000}),
-        Msg = (spend_msg())#{~"sekisho_test_delay_ms" => 500},
+        Msg = (spend_msg())#{~"model" => ~"slow-claude"},
         Self = self(),
         [
             spawn(fun() -> Self ! {done, post("/anthropic/v1/messages", Token, Msg)} end)
@@ -819,6 +825,62 @@ spend_check_failure_refuses(Config) ->
                 []
             )
         end
+    end).
+
+%% A reservation nobody renewed (its node died) is charged at its worst case
+%% when it expires, not freed.
+spend_expired_reservation_charged(Config) ->
+    with_spend_pricing(fun() ->
+        UpId = stub_upstream(Config, ~"spend-expired"),
+        {ok, #{id := KeyId, token := Token}} =
+            sekisho_keys:issue(~"team-spend", UpId, infinity, #{cost_limit_micros => 50_000}),
+        {ok, _} = sekisho_repo:query(
+            ~"INSERT INTO sekisho_spend_reservations (id, virtual_key_id, run_id, model, amount_micros, expires_at, inserted_at) VALUES ('orphan', $1, NULL, 'claude', 25000, now() - interval '1 second', now())",
+            [KeyId]
+        ),
+        ?assertMatch({200, _}, post("/anthropic/v1/messages", Token, spend_msg())),
+        ?assertEqual(0, reservations(KeyId)),
+        {ok, #{spent_cost_micros := 43_000}} = sekisho_upstreams_get_key(KeyId),
+        ?assertMatch([_, _], ledger_rows(KeyId)),
+        ?assertMatch({429, _}, post("/anthropic/v1/messages", Token, spend_msg()))
+    end).
+
+spend_unknown_field_refused(Config) ->
+    with_spend_pricing(fun() ->
+        {ok, UpId} = sekisho_upstreams:create(#{
+            name => ~"spend-fields",
+            format => ~"openai",
+            base_url => ?config(stub_base, Config),
+            auth_mode => ~"api_key",
+            credential => ~"sk-stub"
+        }),
+        {ok, #{id := KeyId, token := Token}} =
+            sekisho_keys:issue(~"team-spend", UpId, infinity, #{cost_limit_micros => 1_000_000}),
+        Msg = #{~"model" => ~"m", ~"messages" => [], ~"max_completion_tokens" => 10},
+        Refused = [
+            Msg#{~"service_tier" => ~"priority"},
+            Msg#{~"modalities" => [~"text", ~"audio"]},
+            Msg#{~"web_search_options" => #{}},
+            Msg#{~"tools" => [#{~"google_search" => #{}}]}
+        ],
+        [?assertMatch({400, _}, post("/openai/v1/chat/completions", Token, M)) || M <- Refused],
+        ?assertEqual([], ledger_rows(KeyId)),
+        Fn = #{~"type" => ~"function", ~"function" => #{~"name" => ~"f"}},
+        ?assertMatch({200, _}, post("/openai/v1/chat/completions", Token, Msg#{~"tools" => [Fn]}))
+    end).
+
+%% A 504 may come after the provider accepted and billed the request: it is
+%% charged its estimate and not retried.
+spend_gateway_timeout_charged(Config) ->
+    with_spend_pricing(fun() ->
+        UpId = stub_upstream(Config, ~"spend-504"),
+        {ok, #{id := KeyId, token := Token}} =
+            sekisho_keys:issue(~"team-spend", UpId, infinity, #{cost_limit_micros => 1_000_000}),
+        Msg = (spend_msg())#{~"model" => ~"timeout-claude"},
+        ?assertMatch({504, _}, post("/anthropic/v1/messages", Token, Msg)),
+        [#{cost_micros := Cost}] = ledger_rows(KeyId),
+        ?assert(Cost > 0),
+        ?assertEqual(0, reservations(KeyId))
     end).
 
 revoke_endpoint_disables_key(Config) ->
@@ -1723,8 +1785,9 @@ spend_msg() ->
 with_spend_pricing(Fun) ->
     Prev = application:get_env(sekisho, pricing),
     Rate = 1_000_000_000,
+    Rates = #{input => Rate, output => Rate, cache_creation => Rate, cache_read => Rate},
     application:set_env(sekisho, pricing, #{
-        ~"claude" => #{input => Rate, output => Rate, cache_creation => Rate, cache_read => Rate}
+        ~"claude" => Rates, ~"slow-claude" => Rates, ~"timeout-claude" => Rates, ~"m" => Rates
     }),
     try
         Fun()

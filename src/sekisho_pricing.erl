@@ -39,15 +39,18 @@ cost_micros(Model, Usage) ->
     end.
 
 -doc """
-True when `Model` has its own entry in the price table. The `default` entry does
-not count: under a spend limit (ADR 0015) an unlisted model, or an alias of an
-expensive one, must not be charged at a default rate.
+True when `Model` has its own entry in the price table, with all four rates as
+non-negative integers. The `default` entry does not count: under a spend limit
+(ADR 0015) an unlisted model, or an alias of an expensive one, must not be
+charged at a default rate; and a missing rate would make those tokens free.
 """.
 -spec priced(binary()) -> boolean().
 priced(Model) ->
     case application:get_env(sekisho, pricing, #{}) of
-        #{Model := Rates} when is_map(Rates) -> true;
-        _ -> false
+        #{Model := #{input := I, output := O, cache_creation := C, cache_read := R}} ->
+            lists:all(fun(Rate) -> is_integer(Rate) andalso Rate >= 0 end, [I, O, C, R]);
+        _ ->
+            false
     end.
 
 rates(Model) ->

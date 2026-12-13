@@ -19,24 +19,54 @@ spent, plus what requests still in flight may spend, plus the request's own
 worst case, stays within the limit. The worst case is then held as a
 reservation until the request's real cost is in the ledger
 (`sekisho_ledger:record/3` removes it in the same transaction) or the request
-ends without a charge (`release/1`). A reservation left by a crashed process
-expires after `spend_reservation_ttl_s` (default 900 s).
+ends without a charge (`release/1`).
 
-The check and the reservation run under one transaction-scoped advisory lock,
-so concurrent requests see each other's reservations.
+While the request process lives, a holder process renews the reservation every
+third of `spend_reservation_ttl_s` (default 900 s), so a long stream keeps its
+hold. A reservation that expires all the same - its node died, or its charge
+could not be written - is charged at its worst case: a ledger row with no
+tokens and that cost, and a `spend_reservation_expired` log event. The provider
+may have billed it, so an unknown outcome costs budget instead of freeing it.
+
+The check and the reservation run under a transaction-scoped advisory lock, so
+concurrent requests see each other's reservations: one per key, or one for the
+whole gateway when the global limit is set. Waiting for it longer than 2 s fails
+the request with an error.
 """.
 
 -include_lib("kernel/include/logger.hrl").
 
--export([applies/1, reserve/2, release/1]).
+-export([applies/1, reserve/3, release/1, check_config/0]).
 
 -type scope() :: key | daily | run | global.
 
 -export_type([scope/0]).
 
-%% Returns an integer: the driver need not decode `void`.
--define(LOCK,
+%% Both return an integer: the driver need not decode `void`.
+-define(GLOBAL_LOCK,
     ~"SELECT 1 AS locked FROM (SELECT pg_advisory_xact_lock(hashtext('sekisho_spend'))) AS l"
+).
+-define(KEY_LOCK,
+    ~"SELECT 1 AS locked FROM (SELECT pg_advisory_xact_lock(hashtext('sekisho_spend'), hashtext($1))) AS l"
+).
+-define(EXPIRE,
+    ~"""
+    WITH e AS (
+        DELETE FROM sekisho_spend_reservations WHERE expires_at <= now()
+        RETURNING id, virtual_key_id, run_id, model, amount_micros
+    ), s AS (
+        UPDATE sekisho_virtual_keys k SET spent_cost_micros = k.spent_cost_micros + t.total
+        FROM (SELECT virtual_key_id, SUM(amount_micros) AS total FROM e GROUP BY virtual_key_id) t
+        WHERE k.id = t.virtual_key_id
+    )
+    INSERT INTO sekisho_usage_ledger (id, virtual_key_id, team, upstream_id, model,
+        input_tokens, output_tokens, cache_creation_tokens, cache_read_tokens,
+        cost_micros, run_id, inserted_at)
+    SELECT e.id, e.virtual_key_id, k.team, k.upstream_id, e.model, 0, 0, 0, 0,
+        e.amount_micros, e.run_id, now()
+    FROM e JOIN sekisho_virtual_keys k ON k.id = e.virtual_key_id
+    RETURNING virtual_key_id
+    """
 ).
 -define(DEFAULT_TTL_S, 900).
 
@@ -46,23 +76,48 @@ applies(Key) ->
     limits(Key) =/= [].
 
 -doc """
-Admit a request whose worst-case cost is `WorstCase` micros and hold that
-amount until the request is charged or released. Returns the key with the
-reservation attached, the first limit the request would exceed, or a database
-error, which is never treated as room to spend.
+Admit a request for `Model` whose worst-case cost is `WorstCase` micros and
+hold that amount until the request is charged or released. Returns the key with
+the reservation attached, the first limit the request would exceed, or a
+database error, which is never treated as room to spend.
 """.
--spec reserve(map(), non_neg_integer()) ->
+-spec reserve(map(), binary(), non_neg_integer()) ->
     {ok, map()} | {exceeded, scope()} | {error, term()}.
-reserve(Key, WorstCase) ->
+reserve(Key, Model, WorstCase) ->
     case limits(Key) of
         [] ->
             {ok, Key};
         Limits ->
-            try
-                sekisho_repo:transaction(fun() -> reserve_locked(Limits, Key, WorstCase) end)
-            catch
-                Class:Reason -> {error, {Class, reason(Reason)}}
-            end
+            Result =
+                try
+                    sekisho_repo:transaction(fun() ->
+                        reserve_locked(Limits, Key, Model, WorstCase)
+                    end)
+                catch
+                    Class:Reason -> {error, {Class, reason(Reason)}}
+                end,
+            held(Result)
+    end.
+
+held({ok, #{spend_reservation := Id} = Held}) ->
+    Owner = self(),
+    _ = spawn(fun() -> holder(Owner, Id) end),
+    {ok, Held};
+held(Other) ->
+    Other.
+
+-doc """
+Log a global limit that is set but unusable, once at boot. At request time such
+a value counts as 0.
+""".
+-spec check_config() -> ok.
+check_config() ->
+    case application:get_env(sekisho, spend_limit_micros) of
+        {ok, N} when not is_integer(N); N < 0 ->
+            ?LOG_ERROR(#{event => spend_limit_invalid, setting => spend_limit_micros}),
+            ok;
+        _ ->
+            ok
     end.
 
 -doc "Drop the request's reservation, if it has one. For requests that end uncharged.".
@@ -73,14 +128,52 @@ release(#{spend_reservation := Id}) ->
 release(_Key) ->
     ok.
 
-reserve_locked(Limits, Key, WorstCase) ->
-    {ok, _} = sekisho_repo:query(?LOCK, []),
-    {ok, _} = sekisho_repo:query(
-        ~"DELETE FROM sekisho_spend_reservations WHERE expires_at <= now()", []
-    ),
+reserve_locked(Limits, #{id := KeyId} = Key, Model, WorstCase) ->
+    {ok, _} = sekisho_repo:query(~"SET LOCAL lock_timeout = '2s'", []),
+    {ok, _} =
+        case lists:keymember(global, 1, Limits) of
+            true -> sekisho_repo:query(?GLOBAL_LOCK, []);
+            false -> sekisho_repo:query(?KEY_LOCK, [KeyId])
+        end,
+    {ok, Expired} = sekisho_repo:query(?EXPIRE, []),
+    _ = [
+        ?LOG_WARNING(#{event => spend_reservation_expired, virtual_key_id => K})
+     || #{virtual_key_id := K} <- Expired
+    ],
     case check(Limits, Key, WorstCase) of
-        ok -> hold(Key, WorstCase);
+        ok -> hold(Key, Model, WorstCase);
         Other -> Other
+    end.
+
+%% Renews the reservation while the request process lives. It stops when the
+%% process ends or the reservation is gone (charged or released); an unrenewed
+%% reservation expires and is charged.
+holder(Owner, Id) ->
+    Ref = monitor(process, Owner),
+    holder_loop(Ref, Id, ttl() * 1000 div 3).
+
+holder_loop(Ref, Id, Every) ->
+    receive
+        {'DOWN', Ref, process, _, _} -> ok
+    after Every ->
+        case renew(Id) of
+            renewed -> holder_loop(Ref, Id, Every);
+            gone -> demonitor(Ref, [flush])
+        end
+    end.
+
+renew(Id) ->
+    try
+        sekisho_repo:query(
+            ~"UPDATE sekisho_spend_reservations SET expires_at = now() + make_interval(secs => $2) WHERE id = $1 RETURNING id",
+            [Id, ttl()]
+        )
+    of
+        {ok, [_]} -> renewed;
+        {ok, []} -> gone;
+        {error, _} -> renewed
+    catch
+        _:_ -> renewed
     end.
 
 check([], _Key, _WorstCase) ->
@@ -92,7 +185,7 @@ check([{Scope, Limit} | Rest], Key, WorstCase) ->
         {error, _} = Err -> Err
     end.
 
-hold(#{id := KeyId} = Key, WorstCase) ->
+hold(#{id := KeyId} = Key, Model, WorstCase) ->
     Id = binary:encode_hex(crypto:strong_rand_bytes(16), lowercase),
     RunId =
         case Key of
@@ -101,8 +194,8 @@ hold(#{id := KeyId} = Key, WorstCase) ->
         end,
     case
         sekisho_repo:query(
-            ~"INSERT INTO sekisho_spend_reservations (id, virtual_key_id, run_id, amount_micros, expires_at, inserted_at) VALUES ($1, $2, $3, $4, now() + make_interval(secs => $5), now())",
-            [Id, KeyId, RunId, WorstCase, ttl()]
+            ~"INSERT INTO sekisho_spend_reservations (id, virtual_key_id, run_id, model, amount_micros, expires_at, inserted_at) VALUES ($1, $2, $3, $4, $5, now() + make_interval(secs => $6), now())",
+            [Id, KeyId, RunId, Model, WorstCase, ttl()]
         )
     of
         {ok, _} -> {ok, Key#{spend_reservation => Id}};
@@ -129,7 +222,6 @@ global() ->
         {ok, N} when is_integer(N), N >= 0 ->
             [{global, N}];
         {ok, _} ->
-            ?LOG_ERROR(#{event => spend_limit_invalid, setting => spend_limit_micros}),
             [{global, 0}]
     end.
 

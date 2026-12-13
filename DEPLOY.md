@@ -114,9 +114,11 @@ tokens) in the release config; unpriced models record at cost 0 and are logged
 To cap everything the gateway spends, set `{sekisho, [{spend_limit_micros, N}]}`
 in the same currency micros. Per-key limits are set when a key is issued (below).
 Whenever a spend limit applies, a model without its own price entry is refused
-(a `default` entry is not enough), and so are output caps that are not positive
-integers and provider-side tools (web search, MCP servers, code execution). A
-global value that is not a non-negative integer counts as 0. See
+(a `default` entry is not enough, and the entry needs all four rates), and so
+are output caps that are not positive integers, request fields the gateway
+cannot price (such as `service_tier`, `modalities`, `prediction`) and
+provider-side tools (web search, MCP servers, code execution). A global value
+that is not a non-negative integer counts as 0 and is logged at boot. See
 [ADR 0015](docs/adr/0015-spend-limits.md).
 
 The migration that adds the limits builds an index on the usage ledger without

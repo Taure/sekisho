@@ -16,7 +16,7 @@ See ADR 0012.
 
 -export([forward/3, stream/4]).
 %% Pure helpers, exported for unit tests.
--export([limited_request/2]).
+-export([limited_request/4]).
 -export([key_from_headers/1, run_id/2, target_url/6, rewrite_body/4, usage/3, usage_only/1]).
 -export([sse_new/0, sse_scan/3, sse_usage/4, reason_tag/1, streamed/0]).
 -export([valid_model/3]).
@@ -211,7 +211,7 @@ spend(Format, Op, Key, Model, BodyMap) ->
     end.
 
 spend_limited(Format, Op, Key, Model, BodyMap) ->
-    case limited_request(Model, BodyMap) of
+    case limited_request(Format, Op, Model, BodyMap) of
         ok ->
             Capped = output_cap(Format, Op, BodyMap),
             Encoded = iolist_to_binary(json:encode(Capped)),
@@ -224,18 +224,74 @@ spend_limited(Format, Op, Key, Model, BodyMap) ->
 
 -doc """
 Whether a request can be priced in advance, which a spend limit needs: a model
-with its own price, output caps that are positive integers, and no
-provider-side tools (`tools[].type` other than `custom` or `function`,
-`mcp_servers`, `container`), whose usage and fees the worst case cannot include.
+with a complete price entry of its own, output caps that are positive integers,
+only the top-level fields `allowed_fields/2` lists, and no provider-side tools.
+Any other field may change the rate or add fees the price table cannot express
+(a priority service tier, audio output, predicted outputs, web search options),
+and provider-side tools (web search, MCP, code execution) add input and fees the
+worst case cannot include.
 """.
--spec limited_request(binary(), map()) -> ok | {refuse, binary(), binary()}.
-limited_request(Model, BodyMap) ->
-    case {sekisho_pricing:priced(Model), caps_valid(BodyMap), server_side(BodyMap)} of
-        {false, _, _} -> {refuse, ~"model_unpriced", ~"model not priced"};
-        {_, false, _} -> {refuse, ~"spend_request_refused", ~"invalid output cap"};
-        {_, _, true} -> {refuse, ~"spend_request_refused", ~"server-side tools not allowed"};
-        {true, true, false} -> ok
+-spec limited_request(binary(), chat | embeddings, binary(), map()) ->
+    ok | {refuse, binary(), binary()}.
+limited_request(Format, Op, Model, BodyMap) ->
+    Unknown = maps:keys(maps:without(allowed_fields(Format, Op), BodyMap)),
+    case
+        {sekisho_pricing:priced(Model), caps_valid(BodyMap), Unknown, server_side(Format, BodyMap)}
+    of
+        {false, _, _, _} ->
+            {refuse, ~"model_unpriced", ~"model not priced"};
+        {_, false, _, _} ->
+            {refuse, ~"spend_request_refused", ~"invalid output cap"};
+        {_, _, [_ | _], _} ->
+            {refuse, ~"spend_request_refused", ~"field not allowed under a spend limit"};
+        {_, _, _, true} ->
+            {refuse, ~"spend_request_refused", ~"server-side tools not allowed"};
+        {true, true, [], false} ->
+            ok
     end.
+
+allowed_fields(~"anthropic", _Op) ->
+    [
+        ~"model",
+        ~"messages",
+        ~"max_tokens",
+        ~"system",
+        ~"temperature",
+        ~"top_p",
+        ~"top_k",
+        ~"stop_sequences",
+        ~"stream",
+        ~"metadata",
+        ~"tools",
+        ~"tool_choice",
+        ~"thinking"
+    ];
+allowed_fields(_Format, embeddings) ->
+    [~"model", ~"input", ~"encoding_format", ~"dimensions", ~"user"];
+allowed_fields(_Format, chat) ->
+    [
+        ~"model",
+        ~"messages",
+        ~"max_tokens",
+        ~"max_completion_tokens",
+        ~"temperature",
+        ~"top_p",
+        ~"n",
+        ~"stop",
+        ~"stream",
+        ~"stream_options",
+        ~"tools",
+        ~"tool_choice",
+        ~"parallel_tool_calls",
+        ~"response_format",
+        ~"seed",
+        ~"user",
+        ~"presence_penalty",
+        ~"frequency_penalty",
+        ~"logprobs",
+        ~"top_logprobs",
+        ~"reasoning_effort"
+    ].
 
 caps_valid(Body) ->
     [] =:=
@@ -248,17 +304,21 @@ caps_valid(Body) ->
 cap_valid(absent) -> true;
 cap_valid(N) -> is_integer(N) andalso N > 0.
 
-server_side(#{~"mcp_servers" := _}) -> true;
-server_side(#{~"container" := _}) -> true;
-server_side(#{~"tools" := Tools}) when is_list(Tools) -> lists:any(fun server_tool/1, Tools);
-server_side(#{~"tools" := _}) -> true;
-server_side(_Body) -> false.
+%% Anthropic tools without a `type` are client tools; on the OpenAI format every
+%% tool names its type.
+server_side(Format, #{~"tools" := Tools}) when is_list(Tools) ->
+    lists:any(fun(Tool) -> server_tool(Format, Tool) end, Tools);
+server_side(_Format, #{~"tools" := _}) ->
+    true;
+server_side(_Format, _Body) ->
+    false.
 
-server_tool(#{~"type" := Type}) -> not lists:member(Type, [~"custom", ~"function"]);
-server_tool(Tool) -> not is_map(Tool).
+server_tool(_Format, #{~"type" := Type}) -> not lists:member(Type, [~"custom", ~"function"]);
+server_tool(~"anthropic", Tool) -> not is_map(Tool);
+server_tool(_Format, _Tool) -> true.
 
 spend_reserved(Key, Model, WorstCase) ->
-    case sekisho_spend:reserve(Key, WorstCase) of
+    case sekisho_spend:reserve(Key, Model, WorstCase) of
         {ok, Held} ->
             {ok, Held};
         {exceeded, Scope} ->
@@ -316,6 +376,7 @@ forward_model(Format, Op, Key, BodyMap, Model, Upstream) ->
             end;
         {error, Reason} ->
             ?LOG_ERROR(#{event => upstream_resolve_failed, reason => Reason}),
+            sekisho_spend:release(Key),
             {status, 502, json_headers(), json(#{error => ~"upstream unavailable"})}
     end.
 
@@ -369,17 +430,25 @@ do_request(Format, Op, Key, Model, Url, AuthHeaders, BodyMap) ->
 request(Format, Op, Key, Model, Estimate, Request) ->
     HttpOpts = [{timeout, ?TIMEOUT}, {ssl, sekisho_http:ssl_opts()}],
     case request_with_retries(Request, HttpOpts, 1) of
-        {ok, {{_, 200, _}, _RespHeaders, RespBody}} ->
+        {ok, {{_, Code, _}, _RespHeaders, RespBody}} when Code >= 200, Code < 300 ->
             account(Key, Model, response_usage(Format, Op, Key, Model, Estimate, RespBody)),
-            {status, 200, json_headers(), RespBody};
+            {status, Code, json_headers(), RespBody};
         {ok, {{_, Code, _}, _RespHeaders, RespBody}} ->
-            sekisho_spend:release(Key),
+            settled_error(Code, Key, Model, Estimate),
             {status, Code, json_headers(), upstream_error_body(Code, RespBody)};
         {error, Reason} ->
             ?LOG_ERROR(#{event => upstream_request_failed, reason => reason_tag(Reason)}),
             failed(Key, Model, Estimate, Reason),
             {status, 502, json_headers(), json(#{error => ~"upstream error"})}
     end.
+
+%% A gateway or edge timeout (502, 504, 524) may come after the provider has
+%% accepted the request and billed it, so it is charged the estimate; any other
+%% error status means the request was not served.
+settled_error(Code, Key, Model, Estimate) when Code =:= 502; Code =:= 504; Code =:= 524 ->
+    account(Key, Model, estimated(Key, Model, Estimate));
+settled_error(_Code, Key, _Model, _Estimate) ->
+    sekisho_spend:release(Key).
 
 %% A request that never connected cost nothing. Any other failure (a timeout,
 %% a connection cut mid-response) may have reached the provider, which bills
@@ -465,6 +534,7 @@ request_with_retries(Request, HttpOpts, Attempt) ->
 %% reached the provider, and a retry would be billed again.
 retryable({error, {failed_connect, _}}) -> true;
 retryable({ok, {{_, 429, _}, _, _}}) -> true;
+retryable({ok, {{_, Code, _}, _, _}}) when Code =:= 502; Code =:= 504; Code =:= 524 -> false;
 retryable({ok, {{_, Code, _}, _, _}}) when Code >= 500, Code =< 599 -> true;
 retryable(_) -> false.
 
@@ -527,7 +597,7 @@ await_first(ReqId, Code, Headers, Req0, Spec) ->
         {http, {ReqId, {{_, UpCode, _}, _Hdrs, UpBody}}} ->
             %% Non-2xx: httpc does not stream it. Pass the provider status + body
             %% through as a buffered reply (masked when configured).
-            release(Spec),
+            stream_error_status(Spec, UpCode),
             passthrough_reply(Req0, UpCode, upstream_error_body(UpCode, UpBody));
         {http, {ReqId, {error, Reason}}} ->
             stream_failed(Spec, Reason),
@@ -541,6 +611,12 @@ await_first(ReqId, Code, Headers, Req0, Spec) ->
         settle(Spec, sse_new()),
         error_reply(Req0, 504, ~"upstream timeout")
     end.
+
+%% As `settled_error/4`.
+stream_error_status(Spec, Code) when Code =:= 502; Code =:= 504; Code =:= 524 ->
+    settle(Spec, sse_new());
+stream_error_status(Spec, _Code) ->
+    release(Spec).
 
 %% As `failed/4`: uncharged only if the request never connected.
 stream_failed(Spec, {failed_connect, _}) -> release(Spec);
@@ -960,8 +1036,11 @@ choices(_Body) -> 1.
 
 %% --- helpers ---
 
+%% `connection: close` stops httpc re-sending a request by itself when a reused
+%% connection drops after the provider received it: the provider would bill
+%% both, and a stream would splice two generations together.
 http_headers(AuthHeaders) ->
-    [{binary_to_list(K), binary_to_list(V)} || {K, V} <- AuthHeaders].
+    [{"connection", "close"} | [{binary_to_list(K), binary_to_list(V)} || {K, V} <- AuthHeaders]].
 
 sse_headers() ->
     #{~"content-type" => ~"text/event-stream", ~"cache-control" => ~"no-cache"}.

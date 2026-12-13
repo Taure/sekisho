@@ -45,30 +45,45 @@ the request is forwarded and before the provider credential is resolved:
   plus its own worst case, stays within the limit. Its worst case is then held
   in `sekisho_spend_reservations` until its real cost is written to the ledger,
   which deletes the reservation in the same transaction, or until it ends
-  uncharged. The check and the insert run under one transaction-scoped advisory
+  uncharged. The check and the insert run under a transaction-scoped advisory
   lock, so concurrent requests see each other's reservations and cannot together
-  pass a limit. A reservation left by a crashed node expires after
-  `spend_reservation_ttl_s` (default 900 s, longer than any request).
+  pass a limit: a lock per key, or one for the whole gateway when the global limit
+  is set. A request that waits more than 2 s for it gets `503`.
+- **Renewal and expiry.** While the request process lives, a holder process
+  renews its reservation every third of `spend_reservation_ttl_s` (default
+  900 s), so a stream of any length keeps its hold. A reservation that expires
+  all the same (its node died, or its charge could not be written) is charged at
+  its worst case: a ledger row with that cost and no tokens, and a
+  `spend_reservation_expired` log event. The provider may have billed it, so an
+  unknown outcome costs budget instead of freeing it.
 - **Requests that can be priced.** When any limit applies, a request is refused
   with `400` unless it can be priced in advance:
-  - the model has its own price entry (`model not priced`). ADR 0008's `default`
-    entry does not count: an unlisted model, or an alias of an expensive one,
-    would be charged at the default rate;
+  - the model has its own price entry with all four rates as non-negative
+    integers (`model not priced`). ADR 0008's `default` entry does not count: an
+    unlisted model, or an alias of an expensive one, would be charged at the
+    default rate; and a missing rate would make those tokens free;
   - `max_tokens` and `max_completion_tokens`, when present, are positive
     integers (`invalid output cap`);
-  - no provider-side tools: every `tools[]` entry is a custom or function tool,
-    and there is no `mcp_servers` or `container` (`server-side tools not
+  - only the top-level fields the gateway knows how to price, per format
+    (`field not allowed under a spend limit`). Anything else may change the rate
+    or add fees no price table holds: a priority service tier, audio output,
+    predicted outputs, web search options, `mcp_servers`, `container`;
+  - no provider-side tools: every `tools[]` entry is a custom or function tool;
+    on the OpenAI format each names its `type` (`server-side tools not
     allowed`). Web search, web fetch, MCP and code execution run at the provider,
-    pull in input the estimate cannot see and carry per-use fees no price table
-    holds.
+    pull in input the estimate cannot see and carry per-use fees.
 
   Keys without a limit keep ADR 0008's behaviour.
 - **Errors may cost money.** A non-streaming request is retried only when it
   never connected (`failed_connect`); a timeout or a connection cut mid-response
   may have reached the provider, which bills what it generated, so it is not
-  retried and is charged its estimate (as a stream cut short already is). This
-  amends ADR 0009, which retried every transport error and charged none.
-  Retryable statuses (429, 5xx) are unchanged.
+  retried and is charged its estimate (as a stream cut short already is). A
+  `502`, `504` or `524` is a gateway or edge timeout that may come after the
+  provider accepted the request, so it too is charged its estimate and not
+  retried. Every `2xx` is charged. Requests carry `connection: close`, because
+  `httpc` re-sends a request by itself when a reused connection drops after the
+  provider received it. This amends ADR 0009, which retried every transport
+  error and 5xx and charged none.
 - A refused request gets `429` with `{"error": "spend limit exceeded", "limit":
   "key" | "daily" | "run" | "global"}` and a `spend_limit_exceeded` audit entry
   naming the limit and the run. A daily refusal carries `retry-after` with the
@@ -90,9 +105,10 @@ the request is forwarded and before the provider credential is resolved:
 - An operator can cap spend in money per key, per day, per run and in total, which
   is what budgets are usually set in, and concurrent requests cannot together run
   past a limit.
-- Every request under a limit takes a global advisory lock for a few queries.
-  That serialises admission across the gateway: fine at an agent's request rate,
-  a bottleneck at thousands of requests per second.
+- Admission under a limit serialises per key, or across the gateway when the
+  global limit is set: fine at an agent's request rate, a bottleneck at
+  thousands of requests per second.
+- `connection: close` costs a TLS handshake per upstream request.
 - A limit is held at its worst case, so the last part of a budget is only usable
   by requests small enough to fit: a request with a 64 000-token output cap needs
   that much headroom even if it uses 100 tokens.
@@ -110,6 +126,6 @@ the request is forwarded and before the provider credential is resolved:
 - A refused request still writes an audit entry; a client hammering a key at its
   limit fills the audit log unless the key has an RPM limit (ADR 0010).
 - Migrations: four columns and an index on keys and the ledger, the reservation
-  table, and the backfill. The ledger index is built without `CONCURRENTLY`, so
-  it blocks ledger writes while it builds; on a large ledger, run it in a quiet
-  window.
+  table, and the backfill. The ledger index is built without `CONCURRENTLY`, and
+  the backfill locks the ledger against writes until it commits; on a large
+  ledger, run them in a quiet window.

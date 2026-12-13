@@ -17,6 +17,7 @@ fields() ->
         #kura_field{name = id, type = string, primary_key = true, nullable = false},
         #kura_field{name = virtual_key_id, type = string, nullable = false},
         #kura_field{name = run_id, type = string, nullable = true},
+        #kura_field{name = model, type = string, nullable = false},
         #kura_field{name = amount_micros, type = bigint, nullable = false},
         #kura_field{name = expires_at, type = utc_datetime, nullable = false},
         #kura_field{name = inserted_at, type = utc_datetime, nullable = false}

@@ -62,8 +62,17 @@ default_fallback_test() ->
 priced_test() ->
     Prev = application:get_env(sekisho, pricing),
     try
-        application:set_env(sekisho, pricing, #{~"m" => #{input => 1}}),
+        Full = #{input => 1, output => 2, cache_creation => 0, cache_read => 0},
+        application:set_env(sekisho, pricing, #{
+            ~"m" => Full,
+            ~"partial" => #{input => 1, output => 2},
+            ~"float" => Full#{output => 2.5},
+            ~"negative" => Full#{cache_read => -1}
+        }),
         ?assert(sekisho_pricing:priced(~"m")),
+        ?assertNot(sekisho_pricing:priced(~"partial")),
+        ?assertNot(sekisho_pricing:priced(~"float")),
+        ?assertNot(sekisho_pricing:priced(~"negative")),
         ?assertNot(sekisho_pricing:priced(~"other")),
         application:set_env(sekisho, pricing, #{default => #{input => 1}}),
         ?assertNot(sekisho_pricing:priced(~"other")),

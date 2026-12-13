@@ -107,16 +107,19 @@ embeddings(Rows, Dims) ->
 delay(Body) ->
     try json:decode(Body) of
         #{~"sekisho_test_delay_ms" := Ms} when is_integer(Ms) -> Ms;
+        #{~"model" := <<"slow-", _/binary>>} -> 500;
         _ -> 0
     catch
         _:_ -> 0
     end.
 
 reply(~"/v1/messages", Body, Req) ->
-    case transient_fail(Body) of
-        true ->
+    case {gateway_timeout(Body), transient_fail(Body)} of
+        {true, _} ->
+            cowboy_req:reply(504, json_ct(), ~"{\"error\":\"gateway timeout\"}", Req);
+        {false, true} ->
             cowboy_req:reply(503, json_ct(), ~"{\"error\":\"overloaded\"}", Req);
-        false ->
+        {false, false} ->
             Resp =
                 case wants_cache(Body) of
                     true ->
@@ -219,3 +222,11 @@ sse(_OpenAI) ->
     }.
 
 json_ct() -> #{~"content-type" => ~"application/json"}.
+
+gateway_timeout(Body) ->
+    try json:decode(Body) of
+        #{~"model" := ~"timeout-claude"} -> true;
+        _ -> false
+    catch
+        _:_ -> false
+    end.
