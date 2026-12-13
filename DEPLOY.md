@@ -7,10 +7,10 @@ and virtual keys over the admin API once it is up.
 
 ## Image
 
-Each release from `v0.2.8` on is published as `ghcr.io/taure/sekisho:<tag>` for amd64 and arm64. The image is signed keylessly by this repository's `image.yml` workflow and carries an SPDX SBOM attestation per architecture. Pin it by digest and verify it before use:
+Each release from `v0.2.9` on is published as `ghcr.io/taure/sekisho:<tag>` for amd64 and arm64. The image is signed keylessly by this repository's `image.yml` workflow and carries an SPDX SBOM attestation per architecture. Pin it by digest and verify it before use:
 
 ```bash
-digest=$(docker buildx imagetools inspect ghcr.io/taure/sekisho:v0.2.8 --format '{{json .Manifest.Digest}}' | tr -d '"')
+digest=$(docker buildx imagetools inspect ghcr.io/taure/sekisho:v0.2.9 --format '{{json .Manifest.Digest}}' | tr -d '"')
 cosign verify "ghcr.io/taure/sekisho@$digest" \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
   --certificate-identity https://github.com/Taure/sekisho/.github/workflows/image.yml@refs/heads/main

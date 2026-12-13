@@ -11,7 +11,10 @@ RUN rebar3 as prod release
 # Self-contained runtime (the release bundles ERTS). trixie-slim matches
 # erlang:29's Debian release so the bundled ERTS finds a compatible glibc.
 FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS runtime
+# The pinned base can lag Debian's security fixes; take them at build time so
+# the release's Trivy gate passes on what Debian has already fixed.
 RUN apt-get update \
+    && apt-get upgrade -y --no-install-recommends \
     && apt-get install -y --no-install-recommends openssl libncurses6 ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --system --uid 10001 --no-create-home --shell /usr/sbin/nologin sekisho
