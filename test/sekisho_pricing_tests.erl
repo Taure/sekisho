@@ -58,3 +58,20 @@ default_fallback_test() ->
             2_000_000, sekisho_pricing:cost_micros(~"unknown", usage(2_000_000, 0, 0, 0))
         )
     end).
+
+priced_test() ->
+    Prev = application:get_env(sekisho, pricing),
+    try
+        application:set_env(sekisho, pricing, #{~"m" => #{input => 1}}),
+        ?assert(sekisho_pricing:priced(~"m")),
+        ?assertNot(sekisho_pricing:priced(~"other")),
+        application:set_env(sekisho, pricing, #{default => #{input => 1}}),
+        ?assert(sekisho_pricing:priced(~"other")),
+        application:unset_env(sekisho, pricing),
+        ?assertNot(sekisho_pricing:priced(~"m"))
+    after
+        case Prev of
+            {ok, V} -> application:set_env(sekisho, pricing, V);
+            undefined -> application:unset_env(sekisho, pricing)
+        end
+    end.

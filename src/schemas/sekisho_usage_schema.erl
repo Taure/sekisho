@@ -27,6 +27,7 @@ fields() ->
         #kura_field{name = inserted_at, type = utc_datetime, nullable = false}
     ].
 
-%% `GET /admin/usage?run_id=` and per-run reconstruction (ADR 0014).
+%% `GET /admin/usage?run_id=`, per-run reconstruction (ADR 0014) and per-run
+%% spend limits; daily spend limits sum a key's rows since midnight (ADR 0015).
 indexes() ->
-    [{[run_id], #{}}].
+    [{[run_id], #{}}, {[virtual_key_id, inserted_at], #{}}].

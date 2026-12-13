@@ -26,7 +26,7 @@ unpriced.
 
 -include_lib("kernel/include/logger.hrl").
 
--export([cost_micros/2]).
+-export([cost_micros/2, priced/1]).
 
 -define(PER_MILLION, 1_000_000).
 
@@ -36,6 +36,15 @@ cost_micros(Model, Usage) ->
     case rates(Model) of
         {ok, Rates} -> compute(Rates, Usage);
         none -> 0
+    end.
+
+-doc "True when `Model` has a price, its own or the table's `default`.".
+-spec priced(binary()) -> boolean().
+priced(Model) ->
+    case application:get_env(sekisho, pricing, #{}) of
+        #{Model := _} -> true;
+        #{default := _} -> true;
+        _ -> false
     end.
 
 rates(Model) ->

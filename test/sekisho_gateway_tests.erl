@@ -391,3 +391,11 @@ run_id_test() ->
             ~"", ~"a b", ~"a/b", ~"a\nb", ~"abc\n", ~"caf\x{e9}", ~"a,b", binary:copy(~"r", 129)
         ]
     ].
+
+run_id_required_by_run_limit_test() ->
+    ?assertEqual(
+        {error, ~"run id required"}, sekisho_gateway:run_id(#{}, #{run_cost_limit_micros => 0})
+    ),
+    ?assertEqual(
+        {ok, undefined}, sekisho_gateway:run_id(#{}, #{run_cost_limit_micros => undefined})
+    ).

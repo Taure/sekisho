@@ -191,10 +191,59 @@ forward_authorized(Lane, Op, Key, BodyMap) ->
     Format = atom_to_binary(Lane),
     case valid_model(Format, AuthMode, Model) of
         true ->
-            forward_model(Format, Op, Key, BodyMap, Model, Upstream);
+            case spend(Format, Op, Key, Model, BodyMap) of
+                ok -> forward_model(Format, Op, Key, BodyMap, Model, Upstream);
+                {status, _, _, _} = Refused -> Refused
+            end;
         false ->
             {status, 400, json_headers(), json(#{error => ~"invalid model"})}
     end.
+
+%% Spend limits (ADR 0015) are checked before the credential is resolved. The
+%% request's worst case - its input estimated from its size plus its output cap -
+%% is reserved against every limit, so one request cannot run far past a limit.
+spend(Format, Op, Key, Model, BodyMap) ->
+    case sekisho_spend:applies(Key) of
+        false -> ok;
+        true -> spend_priced(Format, Op, Key, Model, BodyMap)
+    end.
+
+spend_priced(Format, Op, Key, Model, BodyMap) ->
+    case sekisho_pricing:priced(Model) of
+        true ->
+            Capped = output_cap(Format, Op, BodyMap),
+            Encoded = iolist_to_binary(json:encode(Capped)),
+            Reserve = sekisho_pricing:cost_micros(Model, estimate(Op, Capped, Encoded)),
+            spend_checked(Key, Model, Reserve);
+        false ->
+            spend_refused(Key, Model, unpriced),
+            bad_request(~"model not priced")
+    end.
+
+spend_checked(Key, Model, Reserve) ->
+    case sekisho_spend:check(Key, Reserve) of
+        ok ->
+            ok;
+        {exceeded, Scope} ->
+            spend_refused(Key, Model, Scope),
+            {status, 429, json_headers(),
+                json(#{error => ~"spend limit exceeded", limit => atom_to_binary(Scope)})};
+        {error, Reason} ->
+            ?LOG_ERROR(#{
+                event => spend_check_failed, virtual_key_id => maps:get(id, Key), reason => Reason
+            }),
+            {status, 503, json_headers(), json(#{error => ~"spend check unavailable"})}
+    end.
+
+spend_refused(Key, Model, Limit) ->
+    _ = sekisho_audit:write(#{
+        event => ~"spend_limit_exceeded",
+        virtual_key_id => maps:get(id, Key),
+        team => maps:get(team, Key),
+        model => Model,
+        detail => sekisho_ledger:with_run_id(Key, #{limit => atom_to_binary(Limit)})
+    }),
+    ok.
 
 forward_model(Format, Op, Key, BodyMap, Model, Upstream) ->
     case sekisho_upstreams:resolve(Upstream) of
@@ -605,7 +654,7 @@ key_from_headers(Headers) ->
 -doc """
 The run a request belongs to, from the `x-sekisho-run-id` header: 1 to 128
 characters of `A-Z a-z 0-9 . _ : -`. Absent is allowed unless the key has
-`require_run_id`. See ADR 0014.
+`require_run_id` or a per-run spend limit. See ADR 0014 and ADR 0015.
 """.
 -spec run_id(map(), map()) -> {ok, binary() | undefined} | {error, binary()}.
 run_id(#{~"x-sekisho-run-id" := Id}, _Key) ->
@@ -614,6 +663,8 @@ run_id(#{~"x-sekisho-run-id" := Id}, _Key) ->
         nomatch -> {error, ~"invalid run id"}
     end;
 run_id(_Headers, #{require_run_id := true}) ->
+    {error, ~"run id required"};
+run_id(_Headers, #{run_cost_limit_micros := Limit}) when is_integer(Limit) ->
     {error, ~"run id required"};
 run_id(_Headers, _Key) ->
     {ok, undefined}.

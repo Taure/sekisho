@@ -26,6 +26,11 @@ fields() ->
         %% per-minute request / token caps; null = unlimited
         #kura_field{name = rpm_limit, type = integer, nullable = true},
         #kura_field{name = tpm_limit, type = integer, nullable = true},
+        %% spend limits in currency micros (ADR 0015); null = unlimited
+        #kura_field{name = cost_limit_micros, type = bigint, nullable = true},
+        #kura_field{name = daily_cost_limit_micros, type = bigint, nullable = true},
+        #kura_field{name = run_cost_limit_micros, type = bigint, nullable = true},
+        #kura_field{name = spent_cost_micros, type = bigint, nullable = false, default = 0},
         %% refuse requests without `x-sekisho-run-id`
         #kura_field{name = require_run_id, type = boolean, nullable = false, default = false},
         #kura_field{name = inserted_at, type = utc_datetime, nullable = false},

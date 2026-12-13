@@ -30,7 +30,7 @@ record(#{id := KeyId, team := Team} = Key, Model, Usage) ->
     CostMicros = sekisho_pricing:cost_micros(Model, Usage),
     Result = sekisho_repo:transaction(fun() ->
         {ok, _} = insert_usage(Key, Model, Usage, CostMicros),
-        {ok, _} = bump_spent(Key, In + Out + Cc + Cr),
+        {ok, _} = bump_spent(Key, In + Out + Cc + Cr, CostMicros),
         ok
     end),
     %% Audit is written after the accounting commits (and through the serialised
@@ -96,8 +96,8 @@ with_run_id(_Key, Map) -> Map.
 
 %% Atomic increment: a read-modify-write would lose updates under concurrent
 %% requests on the same key, making the budget gate unreliable.
-bump_spent(#{id := KeyId}, Add) ->
+bump_spent(#{id := KeyId}, Tokens, CostMicros) ->
     sekisho_repo:query(
-        ~"UPDATE sekisho_virtual_keys SET spent_tokens = spent_tokens + $1, updated_at = now() WHERE id = $2",
-        [Add, KeyId]
+        ~"UPDATE sekisho_virtual_keys SET spent_tokens = spent_tokens + $1, spent_cost_micros = spent_cost_micros + $2, updated_at = now() WHERE id = $3",
+        [Tokens, CostMicros, KeyId]
     ).
