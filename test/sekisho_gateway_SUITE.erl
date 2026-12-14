@@ -15,6 +15,7 @@
     anthropic_stream_proxies_and_accounts/1,
     openai_stream_proxies_and_accounts/1,
     read_api_requires_admin/1,
+    read_token_only_reads/1,
     read_api_lists_keys_without_secrets/1,
     read_api_lists_usage_filtered/1,
     read_api_lists_audit/1,
@@ -101,6 +102,7 @@ all() ->
         anthropic_stream_proxies_and_accounts,
         openai_stream_proxies_and_accounts,
         read_api_requires_admin,
+        read_token_only_reads,
         read_api_lists_keys_without_secrets,
         read_api_lists_usage_filtered,
         read_api_lists_audit,
@@ -435,6 +437,25 @@ read_api_requires_admin(_Config) ->
     ?assertEqual(401, C2),
     {C3, _} = admin_get("/admin/audit", ~"wrong"),
     ?assertEqual(401, C3).
+
+read_token_only_reads(_Config) ->
+    os:putenv("SEKISHO_ADMIN_TOKEN", "admin-secret"),
+    os:putenv("SEKISHO_READ_TOKEN", "read-secret"),
+    try
+        [
+            ?assertMatch({200, _}, admin_get(Path, ~"read-secret"))
+         || Path <- ["/admin/keys", "/admin/usage", "/admin/audit", "/admin/audit/verify"]
+        ],
+        ?assertMatch({401, _}, admin_get("/admin/keys", ~"read-secreT")),
+        ?assertMatch({401, _}, admin_post("/admin/keys", ~"read-secret", #{})),
+        ?assertMatch({401, _}, admin_post("/admin/upstreams", ~"read-secret", #{})),
+        ?assertMatch({401, _}, admin_post("/admin/keys/x/revoke", ~"read-secret", #{})),
+        os:putenv("SEKISHO_READ_TOKEN", ""),
+        ?assertMatch({401, _}, admin_get("/admin/keys", ~"")),
+        ?assertMatch({200, _}, admin_get("/admin/keys", ~"admin-secret"))
+    after
+        os:unsetenv("SEKISHO_READ_TOKEN")
+    end.
 
 read_api_lists_keys_without_secrets(Config) ->
     Base = ?config(stub_base, Config),

@@ -129,7 +129,7 @@ clamp(N, _Lo, Hi) when N > Hi -> Hi;
 clamp(N, _Lo, _Hi) -> N.
 
 with_admin(Req, Fun) ->
-    case sekisho_admin_auth:authorised(Req) of
+    case sekisho_admin_auth:readable(Req) of
         true -> Fun();
         false -> {status, 401, jh(), j(#{error => ~"unauthorized"})}
     end.

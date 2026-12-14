@@ -60,3 +60,13 @@ salt.
   later without an API break (the response already returns `limit`/`offset`).
 - The endpoints are list-only (no single-row fetch yet); add `GET
   /admin/keys/:id` etc. if a need appears.
+
+## Amendment: a read-only token (2026-12-14)
+
+A status job or dashboard that only reports spend had to hold the admin token,
+which can also issue and revoke keys and create upstreams. An optional
+`SEKISHO_READ_TOKEN` now opens the four `GET` endpoints above and nothing else
+(`sekisho_admin_auth:readable/1`); the write endpoints still accept only the
+admin token. It uses the same constant-time check, and unset or empty it opens
+nothing. The read endpoints return no secrets by construction, so a leaked read
+token exposes spend and audit metadata, never a key or a credential.

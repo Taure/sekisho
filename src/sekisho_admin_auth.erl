@@ -1,16 +1,27 @@
 -module(sekisho_admin_auth).
 -moduledoc """
-Shared admin bearer-token check, compared constant-time against
-`SEKISHO_ADMIN_TOKEN`. Used by every admin endpoint. An empty or unset
-`SEKISHO_ADMIN_TOKEN` denies all access.
+Shared admin bearer-token checks, compared constant-time.
+
+`SEKISHO_ADMIN_TOKEN` guards every admin endpoint. `SEKISHO_READ_TOKEN`, if
+set, also opens the read-only `GET` endpoints, so a dashboard or status job can
+read spend without being able to issue or revoke keys. An empty or unset token
+denies all access.
 """.
 
--export([authorised/1]).
+-export([authorised/1, readable/1]).
 
 -doc "True if the request carries the configured admin bearer token.".
 -spec authorised(cowboy_req:req()) -> boolean().
 authorised(Req) ->
-    Expected = list_to_binary(os:getenv("SEKISHO_ADMIN_TOKEN", "")),
+    matches(Req, "SEKISHO_ADMIN_TOKEN").
+
+-doc "True if the request carries the admin token or the read token.".
+-spec readable(cowboy_req:req()) -> boolean().
+readable(Req) ->
+    authorised(Req) orelse matches(Req, "SEKISHO_READ_TOKEN").
+
+matches(Req, Var) ->
+    Expected = list_to_binary(os:getenv(Var, "")),
     case cowboy_req:header(~"authorization", Req) of
         <<"Bearer ", Token/binary>> when byte_size(Expected) > 0 -> constant_eq(Token, Expected);
         _ -> false
