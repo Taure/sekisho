@@ -174,15 +174,82 @@ usage_not_count_test() ->
         sekisho_gateway:usage(~"openai", embeddings, #{~"usage" => #{~"prompt_tokens" => ~"9"}})
     ).
 
-usage_only_drops_arrays_and_floats_test() ->
+usage_only_marks_floats_test() ->
     Bin =
         ~"{\"data\":[{\"embedding\":[0.1,0.2]}],\"x\":1.5,\"usage\":{\"prompt_tokens\":9}}\n",
     ?assertEqual(
-        #{~"data" => [], ~"x" => 0, ~"usage" => #{~"prompt_tokens" => 9}},
+        #{~"data" => [], ~"x" => float, ~"usage" => #{~"prompt_tokens" => 9}},
         sekisho_gateway:usage_only(Bin)
     ),
     ?assertError(_, sekisho_gateway:usage_only(~"{\"a\":1} trailing")),
     ?assertError(_, sekisho_gateway:usage_only(~"data: x")).
+
+float_counts_are_not_counts_test() ->
+    Body = ~"{\"usage\":{\"prompt_tokens\":1.0e5,\"completion_tokens\":5}}",
+    ?assertEqual(
+        error, sekisho_gateway:usage(~"openai", chat, sekisho_gateway:usage_only(Body))
+    ),
+    Cached =
+        ~"{\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":5,\"prompt_tokens_details\":{\"cached_tokens\":90.0}}}",
+    ?assertEqual(
+        {ok, #{input => 100, output => 5, cache_creation => 0, cache_read => 0}},
+        sekisho_gateway:usage(~"openai", chat, sekisho_gateway:usage_only(Cached))
+    ).
+
+float_cache_counts_are_not_counts_test() ->
+    Body =
+        ~"{\"usage\":{\"input_tokens\":10,\"output_tokens\":5,\"cache_creation_input_tokens\":1.0e5}}",
+    ?assertEqual(
+        error, sekisho_gateway:usage(~"anthropic", chat, sekisho_gateway:usage_only(Body))
+    ),
+    Null =
+        ~"{\"usage\":{\"input_tokens\":10,\"output_tokens\":5,\"cache_read_input_tokens\":null}}",
+    ?assertEqual(
+        {ok, #{input => 10, output => 5, cache_creation => 0, cache_read => 0}},
+        sekisho_gateway:usage(~"anthropic", chat, sekisho_gateway:usage_only(Null))
+    ).
+
+float_cache_read_is_not_a_count_test() ->
+    Body =
+        ~"{\"usage\":{\"input_tokens\":10,\"output_tokens\":5,\"cache_read_input_tokens\":1.0e5}}",
+    ?assertEqual(
+        error, sekisho_gateway:usage(~"anthropic", chat, sekisho_gateway:usage_only(Body))
+    ),
+    Stream =
+        ~"data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10,\"cache_read_input_tokens\":1.0e5}}}\n\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":5}}\n\n",
+    ?assertMatch(#{estimated := true}, charged(~"anthropic", #{~"max_tokens" => 50}, Stream)).
+
+later_malformed_start_drops_input_test() ->
+    Bin =
+        ~"data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10}}}\n\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":9.0e5}}}\n\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":5}}\n\n",
+    Est = iolist_size(json:encode(#{~"max_tokens" => 50})) div 4,
+    ?assertMatch(
+        #{input := Est, estimated := true}, charged(~"anthropic", #{~"max_tokens" => 50}, Bin)
+    ).
+
+stream_float_cache_counts_are_estimated_test() ->
+    Bin =
+        ~"data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10,\"cache_creation_input_tokens\":1.0e5}}}\n\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":5}}\n\n",
+    ?assertMatch(#{estimated := true}, charged(~"anthropic", #{~"max_tokens" => 50}, Bin)).
+
+stream_later_float_drops_earlier_count_test() ->
+    OpenAI =
+        ~"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":9.0e5,\"completion_tokens\":9.0e5}}\n\n",
+    ?assertMatch(
+        #{estimated := true, output := 50}, charged(~"openai", #{~"max_tokens" => 50}, OpenAI)
+    ),
+    Anthropic =
+        ~"data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10}}}\n\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":7}}\n\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":9.0e5}}\n\n",
+    ?assertMatch(
+        #{estimated := true, output := 50}, charged(~"anthropic", #{~"max_tokens" => 50}, Anthropic)
+    ).
+
+stream_float_counts_are_estimated_test() ->
+    Bin = ~"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":1.0e5,\"completion_tokens\":5}}\n\n",
+    ?assertMatch(
+        #{estimated := true, output := 50},
+        charged(~"openai", #{~"max_tokens" => 50}, Bin)
+    ).
 
 stream_usage_anthropic_cached_test() ->
     Body =

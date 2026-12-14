@@ -39,6 +39,11 @@ See ADR 0012.
 -define(MAX_LINE, 1_048_576).
 -define(SETTLE_TIMEOUT, 30_000).
 -define(IS_COUNT(N), (is_integer(N) andalso N >= 0)).
+%% A present non-count makes the whole usage unreadable, so it is charged high,
+%% never as 0.
+-define(IS_OPT_COUNT(K, M),
+    (not is_map_key(K, M) orelse map_get(K, M) =:= null orelse ?IS_COUNT(map_get(K, M)))
+).
 -define(STREAMED, sekisho_streamed).
 -define(VERTEX_ANTHROPIC_VERSION, ~"vertex-2023-10-16").
 
@@ -958,11 +963,15 @@ OpenAI format `prompt_tokens` includes cached tokens, reported in
 `prompt_tokens_details.cached_tokens`; those are moved from `input` to
 `cache_read`, so they are charged at the cache-read rate. Embeddings responses
 carry only `prompt_tokens` (no completion), so output is 0. `error` when the
-response reports no usable counters.
+response reports no usable counters, or an Anthropic cache counter that is
+present but not a count.
 """.
 -spec usage(binary(), chat | embeddings, term()) -> {ok, sekisho_ledger:usage()} | error.
 usage(~"anthropic", chat, #{~"usage" := #{~"input_tokens" := In, ~"output_tokens" := Out} = U}) when
-    ?IS_COUNT(In), ?IS_COUNT(Out)
+    ?IS_COUNT(In),
+    ?IS_COUNT(Out),
+    ?IS_OPT_COUNT(~"cache_creation_input_tokens", U),
+    ?IS_OPT_COUNT(~"cache_read_input_tokens", U)
 ->
     {ok, #{
         input => In,
@@ -1006,8 +1015,9 @@ count(Name, Map) ->
 
 -doc """
 Decode a JSON document keeping only what usage can be read from: every array
-decodes to `[]` and every float to `0`, so content, embeddings and logprobs are
-never built as terms. Raises on anything that is not a single JSON value.
+decodes to `[]` and every float to the atom `float`, so content, embeddings and
+logprobs are never built as terms, and a float where a token count belongs is
+not a count. Raises on anything that is not a single JSON value.
 """.
 -spec usage_only(binary()) -> term().
 usage_only(Bin) ->
@@ -1015,7 +1025,7 @@ usage_only(Bin) ->
         array_start => fun(_) -> [] end,
         array_push => fun(_, Acc) -> Acc end,
         array_finish => fun(_, Old) -> {[], Old} end,
-        float => fun(_) -> 0 end
+        float => fun(_) -> float end
     },
     {Term, ok, <<>>} = json:decode(Bin, ok, Decoders),
     Term.
@@ -1046,7 +1056,9 @@ Fold one upstream chunk into the usage state. Only complete `data:` lines that
 mention `"usage"` are decoded, with `usage_only/1`. A line longer than 1 MiB is
 skipped, not decoded. OpenAI reports both counters in its usage chunk (the last
 one wins); Anthropic reports input and prompt-cache counters in
-`message_start` and output in each `message_delta` (the last one wins).
+`message_start` and output in each `message_delta` (the last one wins). A
+counter that is present but not a count clears what was seen for it, so the
+estimate applies instead of an earlier, lower value.
 """.
 -spec sse_scan(binary(), binary(), sse()) -> sse().
 sse_scan(Format, Chunk, #{carry := Carry, seen := Seen, bytes := Bytes} = Sse) ->
@@ -1092,12 +1104,18 @@ line(_Format, _Line, Seen) ->
     Seen.
 
 seen(~"anthropic", #{~"message" := #{~"usage" := #{~"input_tokens" := In} = U}}, Seen) when
-    ?IS_COUNT(In)
+    ?IS_COUNT(In),
+    ?IS_OPT_COUNT(~"cache_creation_input_tokens", U),
+    ?IS_OPT_COUNT(~"cache_read_input_tokens", U)
 ->
     Input = {In, count(~"cache_creation_input_tokens", U), count(~"cache_read_input_tokens", U)},
     maps:merge(#{input => Input}, Seen);
+seen(~"anthropic", #{~"message" := #{~"usage" := #{~"input_tokens" := _}}}, Seen) ->
+    maps:remove(input, Seen);
 seen(~"anthropic", #{~"usage" := #{~"output_tokens" := Out}}, Seen) when ?IS_COUNT(Out) ->
     Seen#{output => Out};
+seen(~"anthropic", #{~"usage" := #{~"output_tokens" := _}}, Seen) ->
+    maps:remove(output, Seen);
 seen(
     ~"openai", #{~"usage" := #{~"prompt_tokens" := In, ~"completion_tokens" := Out} = U}, Seen
 ) when
@@ -1105,6 +1123,8 @@ seen(
 ->
     Cached = cached(In, U),
     Seen#{input => {In - Cached, 0, Cached}, output => Out};
+seen(~"openai", #{~"usage" := #{~"prompt_tokens" := _, ~"completion_tokens" := _}}, Seen) ->
+    maps:without([input, output], Seen);
 seen(_Format, _Obj, Seen) ->
     Seen.
 

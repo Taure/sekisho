@@ -76,14 +76,17 @@ paths gets a 405 with `allow: POST`.
   state, updated from each chunk as it is relayed: the counters seen so far,
   the bytes relayed, and the unterminated last line. Only complete `data:`
   lines that mention `"usage"` are decoded (Anthropic `message_start` and
-  `message_delta`, OpenAI chunks), and they are decoded with every array and
-  float discarded, so logprobs and content never become terms. A line longer
+  `message_delta`, OpenAI chunks), and they are decoded with every array
+  discarded and every float replaced by a marker that is not a count, so
+  logprobs and content never become terms. A line longer
   than 1 MiB is skipped, not decoded. Before this, the whole body was
   accumulated and decoded at the end, and a long stream with `top_logprobs`
   decoded past the heap cap: the process was killed after releasing its guard
   and the finished stream was charged nothing.
 - Every stream, finished or not, is charged the same way. Counters the stream
-  reported are charged as-is. An unreported output count is charged as the
+  reported are charged as-is; a counter that arrives malformed (not a
+  non-negative integer, such as a float) counts as unreported, even when an
+  earlier chunk reported it validly. An unreported output count is charged as the
   request's output cap (the larger of `max_tokens` and `max_completion_tokens`
   when both are set), else as the relayed bytes divided by four or
   `default_max_output_tokens`, whichever is larger, times `n`; an unreported
@@ -122,12 +125,14 @@ paths gets a 405 with `allow: POST`.
   upstream is still charged. The request process waits for the worker's result,
   and answers 502 if the worker dies.
 - The worker reads usage from a 200 without decoding the response: a usage-only
-  decode (OTP `json:decode/3` with array and float decoders that discard) runs
+  decode (OTP `json:decode/3` with an array decoder that discards and a float
+  decoder that leaves a marker that is not a count) runs
   in its own process under the same heap cap. A 2048 x 1536 embeddings response
   decoded whole passes the cap, which killed the worker: the client got a 502
   and nothing was charged. The response is relayed to the client as the raw
   binary either way. A 200 whose usage cannot be read (not JSON, over the cap
-  even without its arrays, or no usage counters) is charged the estimate (the
+  even without its arrays, no usage counters, or a counter, including an
+  Anthropic cache counter, that is not a non-negative integer) is charged the estimate (the
   request body's bytes divided by four, plus the output cap times `n` for chat;
   embeddings have no output) and written to the audit log as
   `usage_estimated`.
