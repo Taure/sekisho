@@ -5,7 +5,8 @@ Date: 2026-06-01
 ## Status
 
 Accepted (v0.1). Extends the admin surface from
-[ADR 0001](0001-gateway-security-model.md).
+[ADR 0001](0001-gateway-security-model.md). Amended 2026-12-14: a read-only
+token (see the end).
 
 ## Context
 
@@ -60,3 +61,25 @@ salt.
   later without an API break (the response already returns `limit`/`offset`).
 - The endpoints are list-only (no single-row fetch yet); add `GET
   /admin/keys/:id` etc. if a need appears.
+
+## Amendment: a read-only token (2026-12-14)
+
+A status job or dashboard that only reports spend had to hold the admin token,
+which can also issue and revoke keys and create upstreams. An optional
+`SEKISHO_READ_TOKEN` now opens the three list endpoints above and nothing else
+(`sekisho_admin_auth:readable/1`); the write endpoints still accept only the
+admin token.
+
+- **Verify stays admin-only.** `GET /admin/audit/verify` loads the whole audit
+  chain into one process, so its memory grows with the chain, and a
+  low-trust, polling credential must not be able to start it.
+- **Same check, with a floor.** The comparison is the same constant-time one.
+  Unset, empty or shorter than 32 bytes, the read token opens nothing, since
+  there is no limit on failed attempts.
+- **Key rows are an allowlist** of named columns, so a secret column added
+  later is never returned to either token.
+- **What a leaked read token exposes:** spend, audit metadata and the key
+  inventory (team names, upstream ids, limits, expiry, enabled state), never a
+  key secret or a provider credential.
+- **Reads are not audited,** so the audit log does not show which token pulled
+  the evidence.

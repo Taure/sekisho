@@ -11,6 +11,7 @@ start(_StartType, _StartArgs) ->
         ok ->
             ok = sekisho_spend:check_config(),
             ok = sekisho_pricing:check_config(),
+            ok = sekisho_admin_auth:check_config(),
             start_with_proxy();
         {error, _} = Err ->
             ?LOG_ERROR(#{event => db_ca_file_unusable, variable => ~"SEKISHO_DB_CA_FILE"}),
