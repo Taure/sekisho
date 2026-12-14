@@ -71,8 +71,16 @@ ignored and the whole prompt is charged as input. A new OpenAI-format upstream i
 checked against its provider's documented semantics before it is priced.
 
 Because the OpenAI format reported no cache counters before, a price entry may
-carry `cache_read => 0` for such a model. After this change that makes cached
-tokens free, so `sekisho_pricing:check_config/0` logs each such entry at boot
-(`cache_read_free`), a missing cache rate is charged at the input rate, and the
-worst-case hold uses the dearest of the input, cache-write and cache-read rates.
+carry `cache_read => 0` for such a model. After this change that would make
+cached tokens free, so:
 
+- `sekisho_pricing:priced/1` refuses a model that charges input but prices cache
+  reads at 0, so it cannot be used under a spend limit until the entry is fixed;
+- `sekisho_pricing:check_config/0` logs each such entry at boot
+  (`cache_read_free`);
+- a missing cache rate is charged at the input rate;
+- the worst-case hold uses the dearest of the input, cache-write and cache-read
+  rates (ADR 0015).
+
+Operators check every `cache_read` before upgrading: where a provider lists no
+cached rate, it is set to the input rate.

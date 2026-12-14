@@ -123,6 +123,10 @@ usage_openai_cached_test() ->
         {ok, #{input => 30, output => 5, cache_creation => 0, cache_read => 70}},
         Usage(#{~"cached_tokens" => 70})
     ),
+    ?assertEqual(
+        {ok, #{input => 0, output => 5, cache_creation => 0, cache_read => 100}},
+        Usage(#{~"cached_tokens" => 100})
+    ),
     [
         ?assertEqual(
             {ok, #{input => 100, output => 5, cache_creation => 0, cache_read => 0}},

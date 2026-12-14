@@ -19,10 +19,10 @@ Pricing comes from app config:
 
 Each per-counter value is the price in **micros per one million tokens** (an
 integer, so all arithmetic is exact). A missing cache rate is charged at the
-input rate, so leaving it out never makes cached tokens free. A model with no entry falls back to
-`default`; with no `default` either, the cost is 0 and the request is logged - so
-a missing price never blocks or mis-charges a forward, it is just visibly
-unpriced.
+input rate, so leaving it out never makes cached tokens free. A model with no
+entry falls back to `default`; with no `default` either, the cost is 0 and the
+request is logged - so a missing price never blocks or mis-charges a forward, it
+is just visibly unpriced.
 
 Under a spend limit (ADR 0015) a model also needs `context_tokens`, its context
 window: the worst case of a request is its whole window as input, since the
@@ -47,8 +47,10 @@ cost_micros(Model, Usage) ->
 True when `Model` can be priced under a spend limit: it has its own entry in the
 price table, with all four rates as non-negative integers and `context_tokens`
 as a positive integer. The `default` entry does not count: an unlisted model, or
-an alias of an expensive one, must not be charged at a default rate; and a
-missing rate would make those tokens free.
+an alias of an expensive one, must not be charged at a default rate; and under a
+limit every rate is an explicit price, never an inherited one. A model that
+charges input but prices cache reads at 0 is refused too: its cached prompt
+tokens would be recorded as free while the provider bills them.
 """.
 -spec priced(binary()) -> boolean().
 priced(Model) ->
@@ -58,7 +60,8 @@ priced(Model) ->
                 input := I, output := O, cache_creation := C, cache_read := R, context_tokens := Ctx
             }
         } when is_integer(Ctx), Ctx > 0 ->
-            lists:all(fun(Rate) -> is_integer(Rate) andalso Rate >= 0 end, [I, O, C, R]);
+            lists:all(fun(Rate) -> is_integer(Rate) andalso Rate >= 0 end, [I, O, C, R]) andalso
+                not free_cache_read(I, R);
         _ ->
             false
     end.
@@ -74,28 +77,40 @@ accepts.
 worst_case_micros(Model, Inputs, Output) ->
     case application:get_env(sekisho, pricing, #{}) of
         #{
-            Model := #{context_tokens := Ctx, input := I, output := O, cache_creation := C} = Rates
+            Model := #{
+                context_tokens := Ctx, input := I, output := O, cache_creation := C, cache_read := R
+            }
         } when
-            is_integer(Ctx), is_integer(I), is_integer(O), is_integer(C)
+            is_integer(Ctx), is_integer(I), is_integer(O), is_integer(C), is_integer(R)
         ->
-            InputRate = lists:max([I, C, maps:get(cache_read, Rates, 0)]),
+            InputRate = dearest(I, dearest(C, R)),
             (Inputs * Ctx * InputRate + Output * O + ?PER_MILLION - 1) div ?PER_MILLION
     end.
 
 -doc """
 Log, once at boot, each price entry that charges input but prices cache reads
-at 0. Cached prompt tokens on such a model are recorded as free, including under
-a spend limit, while the provider bills them.
+at 0. Without a spend limit its cached prompt tokens are recorded as free; under
+one, `priced/1` refuses the model until the entry is fixed.
 """.
 -spec check_config() -> ok.
 check_config() ->
-    _ = [
-        ?LOG_WARNING(#{event => cache_read_free, model => Model})
-     || Model := #{input := I, cache_read := 0} <- application:get_env(sekisho, pricing, #{}),
-        is_integer(I),
-        I > 0
-    ],
-    ok.
+    case application:get_env(sekisho, pricing, #{}) of
+        #{} = Table ->
+            _ = [
+                ?LOG_ERROR(#{event => cache_read_free, model => Model})
+             || Model := #{input := I, cache_read := R} <- Table, free_cache_read(I, R)
+            ],
+            ok;
+        _ ->
+            ?LOG_ERROR(#{event => pricing_invalid, setting => pricing}),
+            ok
+    end.
+
+-spec dearest(non_neg_integer(), non_neg_integer()) -> non_neg_integer().
+dearest(A, B) when A >= B -> A;
+dearest(_A, B) -> B.
+
+free_cache_read(I, R) -> is_integer(I) andalso I > 0 andalso R =:= 0.
 
 rates(Model) ->
     Table = application:get_env(sekisho, pricing, #{}),

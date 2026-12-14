@@ -120,8 +120,8 @@ tokens) in the release config; unpriced models record at cost 0 and are logged
 charged at `cache_read` on both formats: on the OpenAI format they are the
 provider's `prompt_tokens_details.cached_tokens`. A missing cache rate is
 charged at the input rate; a `cache_read` of 0 on a model that charges input
-makes cached tokens free, even under a spend limit, and is logged at boot as
-`cache_read_free`. Where a provider lists no cached rate, set `cache_read` to
+would make cached tokens free: it is logged at boot as `cache_read_free`, and
+under a spend limit the model is refused until the entry is fixed. Where a provider lists no cached rate, set `cache_read` to
 the input rate:
 
 ```erlang
@@ -139,7 +139,9 @@ in the same currency micros. Per-key limits are set when a key is issued (below)
 Whenever a spend limit applies, a model without its own price entry is refused
 (a `default` entry is not enough, and the entry needs all four rates and
 `context_tokens`, the model's context window: each request holds its whole
-window at the input rate plus its output cap until it is charged), and so
+window at the dearest of its input and cache rates plus its output cap until it
+is charged; an entry with `cache_read` 0 and a non-zero input rate is refused
+too), and so
 are output caps that are not positive integers, request fields the gateway
 cannot price (such as `service_tier`, `modalities`, `prediction`) and
 provider-side tools (web search, MCP servers, code execution). A global value
