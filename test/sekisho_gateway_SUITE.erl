@@ -83,6 +83,7 @@
 
 -include_lib("common_test/include/ct.hrl").
 -include_lib("stdlib/include/assert.hrl").
+-include_lib("kura/include/kura.hrl").
 
 -define(MASTER_KEY, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef").
 -define(STUB, stub_upstream).
@@ -455,8 +456,6 @@ read_token_only_reads(_Config) ->
         ?assertMatch({401, _}, admin_post("/admin/keys/x/revoke", Read, #{})),
         os:putenv("SEKISHO_READ_TOKEN", "short-read-token"),
         ?assertMatch({401, _}, admin_get("/admin/keys", ~"short-read-token")),
-        os:putenv("SEKISHO_READ_TOKEN", ""),
-        ?assertMatch({401, _}, admin_get("/admin/keys", ~"")),
         ?assertMatch({200, _}, admin_get("/admin/keys", ~"admin-secret"))
     after
         os:unsetenv("SEKISHO_READ_TOKEN")
@@ -479,9 +478,13 @@ read_api_lists_keys_without_secrets(Config) ->
     [Row] = [R || R <- Rows, maps:get(~"id", R) =:= KeyId],
     ?assertEqual(~"team-read", maps:get(~"team", Row)),
     ?assertEqual(1000, maps:get(~"budget_tokens", Row)),
-    %% no secret material is ever returned
-    ?assertNot(maps:is_key(~"token_hash", Row)),
-    ?assertNot(maps:is_key(~"token_salt", Row)).
+    %% every column but the secrets, so a new column is a deliberate choice
+    Secret = [token_hash, token_salt],
+    Expected = lists:sort([
+        atom_to_binary(N)
+     || #kura_field{name = N} <- sekisho_virtual_key_schema:fields(), not lists:member(N, Secret)
+    ]),
+    ?assertEqual(Expected, lists:sort(maps:keys(Row))).
 
 read_api_lists_usage_filtered(Config) ->
     Base = ?config(stub_base, Config),

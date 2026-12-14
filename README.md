@@ -49,9 +49,9 @@ provider's response unchanged.
 
 ## Admin API
 
-All admin endpoints require a bearer token matching `SEKISHO_ADMIN_TOKEN`
-(constant-time compared). The read-only lists of keys, usage and the audit log
-also accept the optional `SEKISHO_READ_TOKEN`. See [DEPLOY.md](DEPLOY.md) for write examples.
+Admin endpoints require a bearer token matching `SEKISHO_ADMIN_TOKEN`
+(constant-time compared); the three read-only lists of keys, usage and the
+audit log also accept the optional `SEKISHO_READ_TOKEN`. See [DEPLOY.md](DEPLOY.md) for write examples.
 
 Keys can be issued with an optional ISO-8601 `expires_at` and revoked with
 `POST /admin/keys/:id/revoke`; revoked or expired keys fail verification with a

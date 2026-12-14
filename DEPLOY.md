@@ -216,14 +216,17 @@ before anything is sent upstream:
 
 ## Reporting (compliance evidence)
 
-The read endpoints expose keys, usage, and audit over the same admin token. They
-never return secrets or bodies (see [ADR 0006](docs/adr/0006-read-api.md)):
+The read endpoints expose keys, usage, and audit. The three lists take the
+admin token or, if set, the read-only `SEKISHO_READ_TOKEN`; verifying the audit
+chain takes the admin token. They never return secrets or bodies (see
+[ADR 0006](docs/adr/0006-read-api.md)):
 
 ```bash
-curl -s "$BASE/admin/keys"  -H "authorization: Bearer $ADMIN"
-curl -s "$BASE/admin/usage?team=my-app&limit=100" -H "authorization: Bearer $ADMIN"
+curl -s "$BASE/admin/keys"  -H "authorization: Bearer $READ"
+curl -s "$BASE/admin/usage?team=my-app&limit=100" -H "authorization: Bearer $READ"
 curl -s "$BASE/admin/audit?event=request" -H "authorization: Bearer $ADMIN"
 
-# Verify the tamper-evident audit hash chain
+# Verify the tamper-evident audit hash chain (admin token only; it loads the
+# whole chain, so do not poll it)
 curl -s "$BASE/admin/audit/verify" -H "authorization: Bearer $ADMIN"
 ```

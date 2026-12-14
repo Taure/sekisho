@@ -31,18 +31,18 @@ key, or any request/response body - those are never persisted.
 -define(MAX_LIMIT, 200).
 
 list_keys(Req) ->
-    with_admin(Req, fun() ->
+    with_reader(Req, fun() ->
         list(?KEY_SCHEMA, [], Req, fun key_view/1)
     end).
 
 list_usage(Req) ->
-    with_admin(Req, fun() ->
+    with_reader(Req, fun() ->
         Filters = filters(Req, [team, virtual_key_id, upstream_id, model, run_id]),
         list(?USAGE_SCHEMA, Filters, Req, fun row_view/1)
     end).
 
 verify_audit(Req) ->
-    with_admin_only(Req, fun() ->
+    with_admin(Req, fun() ->
         case sekisho_audit:verify() of
             {ok, Count} ->
                 {status, 200, jh(), j(#{valid => true, entries => Count})};
@@ -56,7 +56,7 @@ verify_audit(Req) ->
     end).
 
 list_audit(Req) ->
-    with_admin(Req, fun() ->
+    with_reader(Req, fun() ->
         Filters = filters(Req, [event, team, virtual_key_id]),
         list(?AUDIT_SCHEMA, Filters, Req, fun row_view/1)
     end).
@@ -154,13 +154,13 @@ clamp(N, Lo, _Hi) when N < Lo -> Lo;
 clamp(N, _Lo, Hi) when N > Hi -> Hi;
 clamp(N, _Lo, _Hi) -> N.
 
-with_admin(Req, Fun) ->
+with_reader(Req, Fun) ->
     case sekisho_admin_auth:readable(Req) of
         true -> Fun();
         false -> {status, 401, jh(), j(#{error => ~"unauthorized"})}
     end.
 
-with_admin_only(Req, Fun) ->
+with_admin(Req, Fun) ->
     case sekisho_admin_auth:authorised(Req) of
         true -> Fun();
         false -> {status, 401, jh(), j(#{error => ~"unauthorized"})}

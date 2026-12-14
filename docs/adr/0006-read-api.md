@@ -5,7 +5,8 @@ Date: 2026-06-01
 ## Status
 
 Accepted (v0.1). Extends the admin surface from
-[ADR 0001](0001-gateway-security-model.md).
+[ADR 0001](0001-gateway-security-model.md). Amended 2026-12-14: a read-only
+token (see the end).
 
 ## Context
 
@@ -70,8 +71,8 @@ which can also issue and revoke keys and create upstreams. An optional
 admin token.
 
 - **Verify stays admin-only.** `GET /admin/audit/verify` loads the whole audit
-  chain into one process, about 3.8 KB of heap a row, so a low-trust, polling
-  credential must not be able to start it.
+  chain into one process, so its memory grows with the chain, and a
+  low-trust, polling credential must not be able to start it.
 - **Same check, with a floor.** The comparison is the same constant-time one.
   Unset, empty or shorter than 32 bytes, the read token opens nothing, since
   there is no limit on failed attempts.

@@ -117,7 +117,9 @@ dependency.
 - **Internal errors are never reflected** to clients - upstream/crypto/DB error
   terms are logged server-side; the client gets a generic message.
 - **Admin endpoints** (`/admin/*`) authenticate with a constant-time bearer
-  check against `SEKISHO_ADMIN_TOKEN` and fail closed when it is unset. They are
+  check against `SEKISHO_ADMIN_TOKEN` and fail closed when it is unset (the
+  read-only lists also accept `SEKISHO_READ_TOKEN`: amended in
+  [ADR 0006](0006-read-api.md)). They are
   not network-segmented in v0.1; deployments must restrict `/admin/*` at the
   ingress.
 - **Master key** for AES-256-GCM comes from `SEKISHO_MASTER_KEY` at boot. KMS /
