@@ -116,7 +116,13 @@ The two chat lanes are served by a Cowboy middleware listed in
 
 To record per-request cost, set a per-model price table (micros per one million
 tokens) in the release config; unpriced models record at cost 0 and are logged
-(see [ADR 0008](docs/adr/0008-cost-in-currency.md)):
+(see [ADR 0008](docs/adr/0008-cost-in-currency.md)). Cached prompt tokens are
+charged at `cache_read` on both formats: on the OpenAI format they are the
+provider's `prompt_tokens_details.cached_tokens`. A missing cache rate is
+charged at the input rate; a `cache_read` of 0 on a model that charges input
+makes cached tokens free, even under a spend limit, and is logged at boot as
+`cache_read_free`. Where a provider lists no cached rate, set `cache_read` to
+the input rate:
 
 ```erlang
 {sekisho, [

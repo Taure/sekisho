@@ -113,3 +113,34 @@ worst_case_test() ->
             ?assertEqual(1, sekisho_pricing:worst_case_micros(~"tiny", 1, 0))
         end
     ).
+
+missing_cache_rates_charge_input_test() ->
+    Table = #{~"m" => #{input => 1_000_000, output => 0}},
+    with_pricing(Table, fun() ->
+        ?assertEqual(
+            3_000_000, sekisho_pricing:cost_micros(~"m", usage(1_000_000, 0, 1_000_000, 1_000_000))
+        )
+    end).
+
+hold_covers_dear_cache_read_test() ->
+    Table = #{
+        ~"m" => #{
+            input => 1_000_000,
+            output => 0,
+            cache_creation => 1_000_000,
+            cache_read => 3_000_000,
+            context_tokens => 1_000
+        }
+    },
+    with_pricing(Table, fun() ->
+        ?assertEqual(3_000, sekisho_pricing:worst_case_micros(~"m", 1, 0))
+    end).
+
+check_config_test() ->
+    with_pricing(
+        #{
+            ~"free" => #{input => 1, output => 1, cache_creation => 1, cache_read => 0},
+            ~"fine" => #{input => 1, output => 1, cache_creation => 1, cache_read => 1}
+        },
+        fun() -> ?assertEqual(ok, sekisho_pricing:check_config()) end
+    ).

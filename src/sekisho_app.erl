@@ -10,6 +10,7 @@ start(_StartType, _StartArgs) ->
     case db_tls(kura_repo:config(sekisho_repo)) of
         ok ->
             ok = sekisho_spend:check_config(),
+            ok = sekisho_pricing:check_config(),
             start_with_proxy();
         {error, _} = Err ->
             ?LOG_ERROR(#{event => db_ca_file_unusable, variable => ~"SEKISHO_DB_CA_FILE"}),

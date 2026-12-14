@@ -18,7 +18,8 @@ Pricing comes from app config:
 ```
 
 Each per-counter value is the price in **micros per one million tokens** (an
-integer, so all arithmetic is exact). A model with no entry falls back to
+integer, so all arithmetic is exact). A missing cache rate is charged at the
+input rate, so leaving it out never makes cached tokens free. A model with no entry falls back to
 `default`; with no `default` either, the cost is 0 and the request is logged - so
 a missing price never blocks or mis-charges a forward, it is just visibly
 unpriced.
@@ -30,7 +31,7 @@ input a request costs cannot be known from its size.
 
 -include_lib("kernel/include/logger.hrl").
 
--export([cost_micros/2, priced/1, worst_case_micros/3]).
+-export([cost_micros/2, priced/1, worst_case_micros/3, check_config/0]).
 
 -define(PER_MILLION, 1_000_000).
 
@@ -65,22 +66,36 @@ priced(Model) ->
 -doc """
 The most a request for `Model` with `Inputs` inputs (1 for chat; embedding
 items are billed one window each) and `Output` output tokens can cost, in
-micros, rounded up: a context window per input at the dearer of the input and
-cache-write rates, plus its output. Only for a model `priced/1` accepts.
+micros, rounded up: a context window per input at the dearest of the input,
+cache-write and cache-read rates, plus its output. Only for a model `priced/1`
+accepts.
 """.
 -spec worst_case_micros(binary(), pos_integer(), non_neg_integer()) -> non_neg_integer().
 worst_case_micros(Model, Inputs, Output) ->
     case application:get_env(sekisho, pricing, #{}) of
-        #{Model := #{context_tokens := Ctx, input := I, output := O, cache_creation := C}} when
+        #{
+            Model := #{context_tokens := Ctx, input := I, output := O, cache_creation := C} = Rates
+        } when
             is_integer(Ctx), is_integer(I), is_integer(O), is_integer(C)
         ->
-            InputRate =
-                case I >= C of
-                    true -> I;
-                    false -> C
-                end,
+            InputRate = lists:max([I, C, maps:get(cache_read, Rates, 0)]),
             (Inputs * Ctx * InputRate + Output * O + ?PER_MILLION - 1) div ?PER_MILLION
     end.
+
+-doc """
+Log, once at boot, each price entry that charges input but prices cache reads
+at 0. Cached prompt tokens on such a model are recorded as free, including under
+a spend limit, while the provider bills them.
+""".
+-spec check_config() -> ok.
+check_config() ->
+    _ = [
+        ?LOG_WARNING(#{event => cache_read_free, model => Model})
+     || Model := #{input := I, cache_read := 0} <- application:get_env(sekisho, pricing, #{}),
+        is_integer(I),
+        I > 0
+    ],
+    ok.
 
 rates(Model) ->
     Table = application:get_env(sekisho, pricing, #{}),
@@ -95,10 +110,11 @@ rates(Model) ->
     end.
 
 compute(Rates, #{input := In, output := Out, cache_creation := Cc, cache_read := Cr}) ->
-    line(In, rate(input, Rates)) +
+    Input = rate(input, Rates),
+    line(In, Input) +
         line(Out, rate(output, Rates)) +
-        line(Cc, rate(cache_creation, Rates)) +
-        line(Cr, rate(cache_read, Rates)).
+        line(Cc, maps:get(cache_creation, Rates, Input)) +
+        line(Cr, maps:get(cache_read, Rates, Input)).
 
 rate(Key, Rates) -> maps:get(Key, Rates, 0).
 
