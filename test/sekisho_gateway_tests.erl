@@ -109,6 +109,43 @@ usage_openai_test() ->
         })
     ).
 
+usage_openai_cached_test() ->
+    Usage = fun(Details) ->
+        sekisho_gateway:usage(~"openai", chat, #{
+            ~"usage" => #{
+                ~"prompt_tokens" => 100,
+                ~"completion_tokens" => 5,
+                ~"prompt_tokens_details" => Details
+            }
+        })
+    end,
+    ?assertEqual(
+        {ok, #{input => 30, output => 5, cache_creation => 0, cache_read => 70}},
+        Usage(#{~"cached_tokens" => 70})
+    ),
+    [
+        ?assertEqual(
+            {ok, #{input => 100, output => 5, cache_creation => 0, cache_read => 0}},
+            Usage(Bad)
+        )
+     || Bad <- [
+            #{~"cached_tokens" => 101},
+            #{~"cached_tokens" => -1},
+            #{~"cached_tokens" => ~"70"},
+            #{~"cached_tokens" => null},
+            #{},
+            null
+        ]
+    ].
+
+stream_usage_openai_cached_test() ->
+    Bin =
+        ~"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":5,\"prompt_tokens_details\":{\"cached_tokens\":60}}}\n\n",
+    ?assertEqual(
+        #{input => 40, output => 5, cache_creation => 0, cache_read => 60, estimated => false},
+        charged(~"openai", #{~"max_tokens" => 50}, Bin)
+    ).
+
 usage_openai_embeddings_test() ->
     %% embeddings carry only prompt_tokens; output is 0
     ?assertEqual(

@@ -952,10 +952,13 @@ rewrite_body(_Format, _AuthMode, Body, _Stream) ->
 
 -doc """
 Pull a usage map from a decoded (non-stream) provider response. The map carries
-`input`, `output`, and the two Anthropic prompt-cache counters
-(`cache_creation`, `cache_read`); cache counters are 0 for providers that do not
-report them. Embeddings responses carry only `prompt_tokens` (no completion), so
-output is 0. `error` when the response reports no usable counters.
+`input`, `output`, and the two prompt-cache counters (`cache_creation`,
+`cache_read`); cache counters are 0 for providers that do not report them. On the
+OpenAI format `prompt_tokens` includes cached tokens, reported in
+`prompt_tokens_details.cached_tokens`; those are moved from `input` to
+`cache_read`, so they are charged at the cache-read rate. Embeddings responses
+carry only `prompt_tokens` (no completion), so output is 0. `error` when the
+response reports no usable counters.
 """.
 -spec usage(binary(), chat | embeddings, term()) -> {ok, sekisho_ledger:usage()} | error.
 usage(~"anthropic", chat, #{~"usage" := #{~"input_tokens" := In, ~"output_tokens" := Out} = U}) when
@@ -967,10 +970,13 @@ usage(~"anthropic", chat, #{~"usage" := #{~"input_tokens" := In, ~"output_tokens
         cache_creation => count(~"cache_creation_input_tokens", U),
         cache_read => count(~"cache_read_input_tokens", U)
     }};
-usage(~"openai", chat, #{~"usage" := #{~"prompt_tokens" := In, ~"completion_tokens" := Out}}) when
+usage(~"openai", chat, #{
+    ~"usage" := #{~"prompt_tokens" := In, ~"completion_tokens" := Out} = U
+}) when
     ?IS_COUNT(In), ?IS_COUNT(Out)
 ->
-    {ok, usage_map(In, Out)};
+    Cached = cached(In, U),
+    {ok, #{input => In - Cached, output => Out, cache_creation => 0, cache_read => Cached}};
 usage(~"openai", embeddings, #{~"usage" := #{~"prompt_tokens" := In}}) when ?IS_COUNT(In) ->
     {ok, usage_map(In, 0)};
 usage(_Format, _Op, _Other) ->
@@ -978,6 +984,19 @@ usage(_Format, _Op, _Other) ->
 
 usage_map(In, Out) ->
     #{input => In, output => Out, cache_creation => 0, cache_read => 0}.
+
+-doc """
+Cached prompt tokens in an OpenAI-format usage object, from
+`prompt_tokens_details.cached_tokens`. 0 when absent, not a count, or more than
+`prompt_tokens`, so a malformed report is charged at the full input rate.
+""".
+-spec cached(non_neg_integer(), map()) -> non_neg_integer().
+cached(Prompt, #{~"prompt_tokens_details" := #{~"cached_tokens" := N}}) when
+    ?IS_COUNT(N), N =< Prompt
+->
+    N;
+cached(_Prompt, _Usage) ->
+    0.
 
 count(Name, Map) ->
     case maps:get(Name, Map, 0) of
@@ -1079,10 +1098,13 @@ seen(~"anthropic", #{~"message" := #{~"usage" := #{~"input_tokens" := In} = U}},
     maps:merge(#{input => Input}, Seen);
 seen(~"anthropic", #{~"usage" := #{~"output_tokens" := Out}}, Seen) when ?IS_COUNT(Out) ->
     Seen#{output => Out};
-seen(~"openai", #{~"usage" := #{~"prompt_tokens" := In, ~"completion_tokens" := Out}}, Seen) when
+seen(
+    ~"openai", #{~"usage" := #{~"prompt_tokens" := In, ~"completion_tokens" := Out} = U}, Seen
+) when
     ?IS_COUNT(In), ?IS_COUNT(Out)
 ->
-    Seen#{input => {In, 0, 0}, output => Out};
+    Cached = cached(In, U),
+    Seen#{input => {In - Cached, 0, Cached}, output => Out};
 seen(_Format, _Obj, Seen) ->
     Seen.
 
