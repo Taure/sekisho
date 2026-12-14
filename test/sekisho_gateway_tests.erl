@@ -196,6 +196,36 @@ float_counts_are_not_counts_test() ->
         sekisho_gateway:usage(~"openai", chat, sekisho_gateway:usage_only(Cached))
     ).
 
+float_cache_counts_are_not_counts_test() ->
+    Body =
+        ~"{\"usage\":{\"input_tokens\":10,\"output_tokens\":5,\"cache_creation_input_tokens\":1.0e5}}",
+    ?assertEqual(
+        error, sekisho_gateway:usage(~"anthropic", chat, sekisho_gateway:usage_only(Body))
+    ),
+    Null =
+        ~"{\"usage\":{\"input_tokens\":10,\"output_tokens\":5,\"cache_read_input_tokens\":null}}",
+    ?assertEqual(
+        {ok, #{input => 10, output => 5, cache_creation => 0, cache_read => 0}},
+        sekisho_gateway:usage(~"anthropic", chat, sekisho_gateway:usage_only(Null))
+    ).
+
+stream_float_cache_counts_are_estimated_test() ->
+    Bin =
+        ~"data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10,\"cache_creation_input_tokens\":1.0e5}}}\n\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":5}}\n\n",
+    ?assertMatch(#{estimated := true}, charged(~"anthropic", #{~"max_tokens" => 50}, Bin)).
+
+stream_later_float_drops_earlier_count_test() ->
+    OpenAI =
+        ~"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":9.0e5,\"completion_tokens\":9.0e5}}\n\n",
+    ?assertMatch(
+        #{estimated := true, output := 50}, charged(~"openai", #{~"max_tokens" => 50}, OpenAI)
+    ),
+    Anthropic =
+        ~"data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10}}}\n\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":7}}\n\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":9.0e5}}\n\n",
+    ?assertMatch(
+        #{estimated := true, output := 50}, charged(~"anthropic", #{~"max_tokens" => 50}, Anthropic)
+    ).
+
 stream_float_counts_are_estimated_test() ->
     Bin = ~"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":1.0e5,\"completion_tokens\":5}}\n\n",
     ?assertMatch(

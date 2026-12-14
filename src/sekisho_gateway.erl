@@ -39,6 +39,11 @@ See ADR 0012.
 -define(MAX_LINE, 1_048_576).
 -define(SETTLE_TIMEOUT, 30_000).
 -define(IS_COUNT(N), (is_integer(N) andalso N >= 0)).
+%% An optional counter: absent or null, or a count. A present non-count makes
+%% the whole usage unreadable, so it is charged high, never as 0.
+-define(IS_OPT_COUNT(K, M),
+    (not is_map_key(K, M) orelse map_get(K, M) =:= null orelse ?IS_COUNT(map_get(K, M)))
+).
 -define(STREAMED, sekisho_streamed).
 -define(VERTEX_ANTHROPIC_VERSION, ~"vertex-2023-10-16").
 
@@ -962,7 +967,10 @@ response reports no usable counters.
 """.
 -spec usage(binary(), chat | embeddings, term()) -> {ok, sekisho_ledger:usage()} | error.
 usage(~"anthropic", chat, #{~"usage" := #{~"input_tokens" := In, ~"output_tokens" := Out} = U}) when
-    ?IS_COUNT(In), ?IS_COUNT(Out)
+    ?IS_COUNT(In),
+    ?IS_COUNT(Out),
+    ?IS_OPT_COUNT(~"cache_creation_input_tokens", U),
+    ?IS_OPT_COUNT(~"cache_read_input_tokens", U)
 ->
     {ok, #{
         input => In,
@@ -1008,8 +1016,9 @@ count(Name, Map) ->
 Decode a JSON document keeping only what usage can be read from: every array
 decodes to `[]` and every float to the atom `float`, so content, embeddings and
 logprobs are never built as terms, and a float where a token count belongs is
-not a count: the request is charged as if it reported no usage, at the
-over-estimate (#32). Raises on anything that is not a single JSON value.
+not a count. A float main counter, or a float in an optional cache counter,
+makes the usage unreadable, so the request is charged its estimate; in a
+stream, a later malformed counter also drops an earlier valid one (#32). Raises on anything that is not a single JSON value.
 """.
 -spec usage_only(binary()) -> term().
 usage_only(Bin) ->
@@ -1094,12 +1103,18 @@ line(_Format, _Line, Seen) ->
     Seen.
 
 seen(~"anthropic", #{~"message" := #{~"usage" := #{~"input_tokens" := In} = U}}, Seen) when
-    ?IS_COUNT(In)
+    ?IS_COUNT(In),
+    ?IS_OPT_COUNT(~"cache_creation_input_tokens", U),
+    ?IS_OPT_COUNT(~"cache_read_input_tokens", U)
 ->
     Input = {In, count(~"cache_creation_input_tokens", U), count(~"cache_read_input_tokens", U)},
     maps:merge(#{input => Input}, Seen);
+seen(~"anthropic", #{~"message" := #{~"usage" := #{~"input_tokens" := _}}}, Seen) ->
+    maps:remove(input, Seen);
 seen(~"anthropic", #{~"usage" := #{~"output_tokens" := Out}}, Seen) when ?IS_COUNT(Out) ->
     Seen#{output => Out};
+seen(~"anthropic", #{~"usage" := #{~"output_tokens" := _}}, Seen) ->
+    maps:remove(output, Seen);
 seen(
     ~"openai", #{~"usage" := #{~"prompt_tokens" := In, ~"completion_tokens" := Out} = U}, Seen
 ) when
@@ -1107,6 +1122,8 @@ seen(
 ->
     Cached = cached(In, U),
     Seen#{input => {In - Cached, 0, Cached}, output => Out};
+seen(~"openai", #{~"usage" := #{~"prompt_tokens" := _, ~"completion_tokens" := _}}, Seen) ->
+    maps:without([input, output], Seen);
 seen(_Format, _Obj, Seen) ->
     Seen.
 
