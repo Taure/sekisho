@@ -65,8 +65,20 @@ salt.
 
 A status job or dashboard that only reports spend had to hold the admin token,
 which can also issue and revoke keys and create upstreams. An optional
-`SEKISHO_READ_TOKEN` now opens the four `GET` endpoints above and nothing else
+`SEKISHO_READ_TOKEN` now opens the three list endpoints above and nothing else
 (`sekisho_admin_auth:readable/1`); the write endpoints still accept only the
-admin token. It uses the same constant-time check, and unset or empty it opens
-nothing. The read endpoints return no secrets by construction, so a leaked read
-token exposes spend and audit metadata, never a key or a credential.
+admin token.
+
+- **Verify stays admin-only.** `GET /admin/audit/verify` loads the whole audit
+  chain into one process, about 3.8 KB of heap a row, so a low-trust, polling
+  credential must not be able to start it.
+- **Same check, with a floor.** The comparison is the same constant-time one.
+  Unset, empty or shorter than 32 bytes, the read token opens nothing, since
+  there is no limit on failed attempts.
+- **Key rows are an allowlist** of named columns, so a secret column added
+  later is never returned to either token.
+- **What a leaked read token exposes:** spend, audit metadata and the key
+  inventory (team names, upstream ids, limits, expiry, enabled state), never a
+  key secret or a provider credential.
+- **Reads are not audited,** so the audit log does not show which token pulled
+  the evidence.

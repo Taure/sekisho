@@ -1,8 +1,12 @@
 -module(sekisho_admin_read_controller).
 -moduledoc """
-Read-only, admin-authenticated endpoints over the control-plane data so that
-keys, usage, and the audit trail are queryable without touching Postgres
-directly - the "compliance evidence" surface. See ADR 0006.
+Read-only endpoints over the control-plane data so that keys, usage, and the
+audit trail are queryable without touching Postgres directly - the
+"compliance evidence" surface. See ADR 0006.
+
+The three lists accept the admin token or the read token
+(`SEKISHO_READ_TOKEN`). `GET /admin/audit/verify` loads the whole audit chain,
+so it accepts only the admin token.
 
 - `GET /admin/keys` - list virtual keys, **without** any secret material
   (`token_hash`/`token_salt` are never returned).
@@ -38,7 +42,7 @@ list_usage(Req) ->
     end).
 
 verify_audit(Req) ->
-    with_admin(Req, fun() ->
+    with_admin_only(Req, fun() ->
         case sekisho_audit:verify() of
             {ok, Count} ->
                 {status, 200, jh(), j(#{valid => true, entries => Count})};
@@ -82,9 +86,31 @@ apply_filters(Q, []) ->
 apply_filters(Q, [{Field, Value} | Rest]) ->
     apply_filters(kura_query:where(Q, {Field, '=', Value}), Rest).
 
-%% Keys: strip every secret field. Only non-sensitive metadata is returned.
+%% Keys: an allowlist, so a secret column added later is never returned.
 key_view(Row) ->
-    jsonable(maps:without([token_hash, token_salt], Row)).
+    jsonable(
+        maps:with(
+            [
+                id,
+                team,
+                upstream_id,
+                budget_tokens,
+                spent_tokens,
+                enabled,
+                expires_at,
+                rpm_limit,
+                tpm_limit,
+                cost_limit_micros,
+                daily_cost_limit_micros,
+                run_cost_limit_micros,
+                spent_cost_micros,
+                require_run_id,
+                inserted_at,
+                updated_at
+            ],
+            Row
+        )
+    ).
 
 row_view(Row) ->
     jsonable(Row).
@@ -130,6 +156,12 @@ clamp(N, _Lo, _Hi) -> N.
 
 with_admin(Req, Fun) ->
     case sekisho_admin_auth:readable(Req) of
+        true -> Fun();
+        false -> {status, 401, jh(), j(#{error => ~"unauthorized"})}
+    end.
+
+with_admin_only(Req, Fun) ->
+    case sekisho_admin_auth:authorised(Req) of
         true -> Fun();
         false -> {status, 401, jh(), j(#{error => ~"unauthorized"})}
     end.

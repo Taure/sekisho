@@ -440,16 +440,21 @@ read_api_requires_admin(_Config) ->
 
 read_token_only_reads(_Config) ->
     os:putenv("SEKISHO_ADMIN_TOKEN", "admin-secret"),
-    os:putenv("SEKISHO_READ_TOKEN", "read-secret"),
+    Read = ~"read-secret-0123456789abcdef0123456789",
+    os:putenv("SEKISHO_READ_TOKEN", binary_to_list(Read)),
     try
         [
-            ?assertMatch({200, _}, admin_get(Path, ~"read-secret"))
-         || Path <- ["/admin/keys", "/admin/usage", "/admin/audit", "/admin/audit/verify"]
+            ?assertMatch({200, _}, admin_get(Path, Read))
+         || Path <- ["/admin/keys", "/admin/usage", "/admin/audit"]
         ],
-        ?assertMatch({401, _}, admin_get("/admin/keys", ~"read-secreT")),
-        ?assertMatch({401, _}, admin_post("/admin/keys", ~"read-secret", #{})),
-        ?assertMatch({401, _}, admin_post("/admin/upstreams", ~"read-secret", #{})),
-        ?assertMatch({401, _}, admin_post("/admin/keys/x/revoke", ~"read-secret", #{})),
+        ?assertMatch({401, _}, admin_get("/admin/audit/verify", Read)),
+        ?assertMatch({200, _}, admin_get("/admin/audit/verify", ~"admin-secret")),
+        ?assertMatch({401, _}, admin_get("/admin/keys", <<Read/binary, "x">>)),
+        ?assertMatch({401, _}, admin_post("/admin/keys", Read, #{})),
+        ?assertMatch({401, _}, admin_post("/admin/upstreams", Read, #{})),
+        ?assertMatch({401, _}, admin_post("/admin/keys/x/revoke", Read, #{})),
+        os:putenv("SEKISHO_READ_TOKEN", "short-read-token"),
+        ?assertMatch({401, _}, admin_get("/admin/keys", ~"short-read-token")),
         os:putenv("SEKISHO_READ_TOKEN", ""),
         ?assertMatch({401, _}, admin_get("/admin/keys", ~"")),
         ?assertMatch({200, _}, admin_get("/admin/keys", ~"admin-secret"))
