@@ -59,3 +59,28 @@ recorded, never any request or response body.
   contract changes.
 - Token accounting still trusts the upstream's reported counters (same trust
   model as base input/output).
+
+## Amendment (2026-12-14): OpenAI-format cached tokens
+
+The OpenAI format reports cached prompt tokens too, inside `prompt_tokens`, as
+`prompt_tokens_details.cached_tokens`. The usage extractors now move that count
+from `input` to `cache_read`, so it is charged at the cache-read rate. This
+assumes the cached count is a subset of `prompt_tokens`, as it is for OpenAI,
+Gemini and Moonshot; a count larger than `prompt_tokens`, or malformed, is
+ignored and the whole prompt is charged as input. A new OpenAI-format upstream is
+checked against its provider's documented semantics before it is priced.
+
+Because the OpenAI format reported no cache counters before, a price entry may
+carry `cache_read => 0` for such a model. After this change that would make
+cached tokens free, so:
+
+- `sekisho_pricing:priced/1` refuses a model that charges input but prices cache
+  reads at 0, so it cannot be used under a spend limit until the entry is fixed;
+- `sekisho_pricing:check_config/0` logs each such entry at boot
+  (`cache_read_free`);
+- a missing cache rate is charged at the input rate;
+- the worst-case hold uses the dearest of the input, cache-write and cache-read
+  rates (ADR 0015).
+
+Operators check every `cache_read` before upgrading: where a provider lists no
+cached rate, it is set to the input rate.

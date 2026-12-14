@@ -1,6 +1,8 @@
 -module(sekisho_pricing_tests).
 -include_lib("eunit/include/eunit.hrl").
 
+-export([log/2]).
+
 usage(In, Out, Cc, Cr) ->
     #{input => In, output => Out, cache_creation => Cc, cache_read => Cr}.
 
@@ -63,7 +65,7 @@ priced_test() ->
     Prev = application:get_env(sekisho, pricing),
     try
         Full = #{
-            input => 1, output => 2, cache_creation => 0, cache_read => 0, context_tokens => 8
+            input => 1, output => 2, cache_creation => 0, cache_read => 1, context_tokens => 8
         },
         application:set_env(sekisho, pricing, #{
             ~"m" => Full,
@@ -71,7 +73,9 @@ priced_test() ->
             ~"float" => Full#{output => 2.5},
             ~"negative" => Full#{cache_read => -1},
             ~"no_context" => maps:remove(context_tokens, Full),
-            ~"zero_context" => Full#{context_tokens => 0}
+            ~"zero_context" => Full#{context_tokens => 0},
+            ~"free_cache" => Full#{cache_read => 0},
+            ~"free_model" => Full#{input => 0, cache_read => 0}
         }),
         ?assert(sekisho_pricing:priced(~"m")),
         ?assertNot(sekisho_pricing:priced(~"partial")),
@@ -79,6 +83,8 @@ priced_test() ->
         ?assertNot(sekisho_pricing:priced(~"negative")),
         ?assertNot(sekisho_pricing:priced(~"no_context")),
         ?assertNot(sekisho_pricing:priced(~"zero_context")),
+        ?assertNot(sekisho_pricing:priced(~"free_cache")),
+        ?assert(sekisho_pricing:priced(~"free_model")),
         ?assertNot(sekisho_pricing:priced(~"other")),
         application:set_env(sekisho, pricing, #{default => #{input => 1}}),
         ?assertNot(sekisho_pricing:priced(~"other")),
@@ -109,7 +115,59 @@ worst_case_test() ->
         ?assertEqual(3 * 320_000, sekisho_pricing:worst_case_micros(~"m", 3, 0))
     end),
     with_pricing(
-        #{~"tiny" => #{input => 1, output => 1, cache_creation => 0, context_tokens => 1}}, fun() ->
+        #{
+            ~"tiny" => #{
+                input => 1, output => 1, cache_creation => 0, cache_read => 0, context_tokens => 1
+            }
+        },
+        fun() ->
             ?assertEqual(1, sekisho_pricing:worst_case_micros(~"tiny", 1, 0))
         end
     ).
+
+missing_cache_rates_charge_input_test() ->
+    Table = #{~"m" => #{input => 1_000_000, output => 0}},
+    with_pricing(Table, fun() ->
+        ?assertEqual(
+            3_000_000, sekisho_pricing:cost_micros(~"m", usage(1_000_000, 0, 1_000_000, 1_000_000))
+        )
+    end).
+
+hold_covers_dear_cache_read_test() ->
+    Table = #{
+        ~"m" => #{
+            input => 1_000_000,
+            output => 0,
+            cache_creation => 1_000_000,
+            cache_read => 3_000_000,
+            context_tokens => 1_000
+        }
+    },
+    with_pricing(Table, fun() ->
+        ?assertEqual(3_000, sekisho_pricing:worst_case_micros(~"m", 1, 0))
+    end).
+
+check_config_test() ->
+    Table = #{
+        ~"free" => #{input => 1, output => 1, cache_creation => 1, cache_read => 0},
+        ~"fine" => #{input => 1, output => 1, cache_creation => 1, cache_read => 1},
+        ~"zero" => #{input => 0, output => 0, cache_creation => 0, cache_read => 0}
+    },
+    ok = logger:add_handler(pricing_capture, ?MODULE, #{config => #{pid => self()}}),
+    try
+        with_pricing(Table, fun() -> ok = sekisho_pricing:check_config() end),
+        ?assertEqual([~"free"], [M || #{event := cache_read_free, model := M} <- reports()]),
+        with_pricing([{x, 1}], fun() -> ok = sekisho_pricing:check_config() end),
+        ?assertMatch([#{event := pricing_invalid}], reports())
+    after
+        logger:remove_handler(pricing_capture)
+    end.
+
+log(#{msg := {report, R}}, #{config := #{pid := Pid}}) -> Pid ! {report, R};
+log(_, _) -> ok.
+
+reports() ->
+    receive
+        {report, R} -> [R | reports()]
+    after 0 -> []
+    end.
