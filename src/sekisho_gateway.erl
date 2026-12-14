@@ -1006,8 +1006,10 @@ count(Name, Map) ->
 
 -doc """
 Decode a JSON document keeping only what usage can be read from: every array
-decodes to `[]` and every float to `0`, so content, embeddings and logprobs are
-never built as terms. Raises on anything that is not a single JSON value.
+decodes to `[]` and every float to the atom `float`, so content, embeddings and
+logprobs are never built as terms, and a float where a token count belongs is
+not a count: the request is charged as if it reported no usage, at the
+over-estimate (#32). Raises on anything that is not a single JSON value.
 """.
 -spec usage_only(binary()) -> term().
 usage_only(Bin) ->
@@ -1015,7 +1017,7 @@ usage_only(Bin) ->
         array_start => fun(_) -> [] end,
         array_push => fun(_, Acc) -> Acc end,
         array_finish => fun(_, Old) -> {[], Old} end,
-        float => fun(_) -> 0 end
+        float => fun(_) -> float end
     },
     {Term, ok, <<>>} = json:decode(Bin, ok, Decoders),
     Term.
