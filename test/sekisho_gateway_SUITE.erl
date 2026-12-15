@@ -72,6 +72,8 @@
     spend_unknown_field_refused/1,
     spend_gateway_timeout_charged/1,
     spend_unknown_usage_charged_held/1,
+    spend_failed_text_charged_bound/1,
+    spend_failed_image_charged_held/1,
     upstream_call_goes_through_proxy/1,
     ip_upstream_not_proxied/1,
     proxy_survives_client_restart/1,
@@ -160,6 +162,8 @@ all() ->
         spend_unknown_field_refused,
         spend_gateway_timeout_charged,
         spend_unknown_usage_charged_held,
+        spend_failed_text_charged_bound,
+        spend_failed_image_charged_held,
         upstream_call_goes_through_proxy,
         ip_upstream_not_proxied,
         proxy_survives_client_restart,
@@ -932,6 +936,48 @@ spend_unknown_usage_charged_held(Config) ->
         ?assertMatch({200, _}, post("/anthropic/v1/messages", Token, Msg)),
         ?assertMatch([#{cost_micros := 110_000}], ledger_rows(KeyId)),
         {ok, #{spent_cost_micros := 110_000}} = sekisho_upstreams_get_key(KeyId)
+    end).
+
+%% A failed text-only request costs at most a token per byte of its body, plus
+%% the template allowance, plus its cap: far below a wide window's hold
+%% (100_000 + 10 tokens at 1 micro each).
+spend_failed_text_charged_bound(Config) ->
+    with_spend_pricing(fun() ->
+        UpId = stub_upstream(Config, ~"spend-504-text"),
+        {ok, #{id := KeyId, token := Token}} =
+            sekisho_keys:issue(~"team-spend", UpId, infinity, #{cost_limit_micros => 1_000_000}),
+        Msg = (spend_msg())#{
+            ~"model" => ~"wide-timeout-claude",
+            ~"messages" => [#{~"role" => ~"user", ~"content" => ~"hello"}]
+        },
+        ?assertMatch({504, _}, post("/anthropic/v1/messages", Token, Msg)),
+        [#{cost_micros := Cost, input_tokens := In, output_tokens := 10}] = ledger_rows(KeyId),
+        %% the row keeps the size estimate (bytes / 4); the charge is the bound
+        ?assert(Cost >= 4 * In + 2048 + 10),
+        ?assert(Cost < 4 * In + 4 + 2048 + 10),
+        ?assert(Cost < 100_010),
+        ?assertEqual(0, reservations(KeyId))
+    end).
+
+%% An image can cost far more than its bytes, so a failed request with one is
+%% charged its hold.
+spend_failed_image_charged_held(Config) ->
+    with_spend_pricing(fun() ->
+        UpId = stub_upstream(Config, ~"spend-504-image"),
+        {ok, #{id := KeyId, token := Token}} =
+            sekisho_keys:issue(~"team-spend", UpId, infinity, #{cost_limit_micros => 1_000_000}),
+        Image = #{
+            ~"type" => ~"image",
+            ~"source" => #{
+                ~"type" => ~"base64", ~"media_type" => ~"image/png", ~"data" => ~"iVBORw0KGgo="
+            }
+        },
+        Msg = (spend_msg())#{
+            ~"model" => ~"wide-timeout-claude",
+            ~"messages" => [#{~"role" => ~"user", ~"content" => [Image]}]
+        },
+        ?assertMatch({504, _}, post("/anthropic/v1/messages", Token, Msg)),
+        ?assertMatch([#{cost_micros := 100_010}], ledger_rows(KeyId))
     end).
 
 revoke_endpoint_disables_key(Config) ->
@@ -1965,6 +2011,13 @@ with_spend_pricing(Fun) ->
         ~"slow-claude" => Rates,
         ~"timeout-claude" => Rates,
         ~"garbage-claude" => Rates#{context_tokens => 100},
+        ~"wide-timeout-claude" => #{
+            input => 1_000_000,
+            output => 1_000_000,
+            cache_creation => 1_000_000,
+            cache_read => 1_000_000,
+            context_tokens => 100_000
+        },
         ~"m" => Rates
     }),
     try

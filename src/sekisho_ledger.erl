@@ -22,7 +22,14 @@ sum of all four - cached tokens are billed tokens.
     cache_creation := non_neg_integer(),
     cache_read := non_neg_integer(),
     %% True when the provider did not report it (ADR 0015).
-    estimated => boolean()
+    estimated => boolean(),
+    %% For an estimate, the most a text-only request can cost (ADR 0015).
+    bound => #{
+        input := non_neg_integer(),
+        output := non_neg_integer(),
+        cache_creation := non_neg_integer(),
+        cache_read := non_neg_integer()
+    }
 }.
 
 -define(USAGE, sekisho_usage_schema).
@@ -33,7 +40,7 @@ record(#{id := KeyId, team := Team} = Key, Model, Usage) ->
     #{input := In, output := Out, cache_creation := Cc, cache_read := Cr} = Usage,
     Priced = sekisho_pricing:cost_micros(Model, Usage),
     Result = sekisho_repo:transaction(fun() ->
-        Cost = charge(drop_reservation(Key), Key, Usage, Priced),
+        Cost = charge(drop_reservation(Key), Key, minimum(Model, Key, Usage, Priced)),
         {ok, _} = insert_usage(Key, Model, Usage, Cost),
         {ok, _} = bump_spent(Key, In + Out + Cc + Cr, Cost),
         {charged, Cost}
@@ -122,17 +129,25 @@ drop_reservation(_Key) ->
     none.
 
 %% A request charged an estimate (its usage unknown) pays at least what it
-%% held, the bound on what the provider can bill. A reservation that expired
+%% held, the bound on what the provider can bill, or its own bound when that is
+%% lower: the most a text-only request can cost. A reservation that expired
 %% first was charged that hold already, so only the rest is charged now.
-charge(none, _Key, _Usage, Priced) ->
+charge(none, _Key, {Priced, _Floor}) ->
     Priced;
-charge(dropped, Key, Usage, Priced) ->
-    floored(Key, Usage, Priced);
-charge(expired, Key, Usage, Priced) ->
-    max(0, floored(Key, Usage, Priced) - maps:get(spend_held_micros, Key, 0)).
+charge(dropped, _Key, {Priced, Floor}) ->
+    max(Priced, Floor);
+charge(expired, Key, Charges) ->
+    max(0, charge(dropped, Key, Charges) - held(Key)).
 
-floored(Key, #{estimated := true}, Priced) -> max(Priced, maps:get(spend_held_micros, Key, 0));
-floored(_Key, _Usage, Priced) -> Priced.
+minimum(Model, Key, #{estimated := true, bound := Bound}, Priced) ->
+    {Priced, min(held(Key), sekisho_pricing:cost_micros(Model, Bound))};
+minimum(_Model, Key, #{estimated := true}, Priced) ->
+    {Priced, held(Key)};
+minimum(_Model, _Key, _Usage, Priced) ->
+    {Priced, 0}.
+
+held(#{spend_held_micros := Held}) when is_integer(Held), Held >= 0 -> Held;
+held(_Key) -> 0.
 
 -doc """
 Write an audit entry for a charge that has committed. A failure is logged, not

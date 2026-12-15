@@ -56,13 +56,19 @@ the request is forwarded and before the provider credential is resolved:
   lock, so concurrent requests see each other's reservations and cannot together
   pass a limit: always the key's lock, taken after the whole gateway's lock when
   the global limit is set. A request that waits more than 2 s gets `503`.
-- **Unknown outcomes are charged the hold.** When the provider's usage is not
-  known (a stream that ended before its terminal event, `data: [DONE]` or
-  `message_stop`, even if it reported counters along the way; a timeout; a body
-  that cannot be read), the request is charged at least
-  what it held, the bound on what the
-  provider can bill, not an estimate from its size. If its reservation expired
-  first, and was charged then, only any difference is charged.
+- **Unknown outcomes are charged the hold, or a text-only request's bound.**
+  When the provider's usage is not known (a stream that ended before its
+  terminal event, `data: [DONE]` or `message_stop`, even if it reported counters
+  along the way; a timeout; a body that cannot be read), the request is charged
+  at least what it held, the bound on what the provider can bill, not an
+  estimate from its size. A request whose content is text only (no image,
+  document, file or redacted thinking) has a tighter bound, and is charged at
+  least the lower of the two: a token per byte of its body plus 2048 for the
+  chat template and tool instructions the provider adds, and its output cap,
+  never below what a cut stream reported. Text costs at most a token per byte;
+  images and documents do not, which is why they keep the hold. If its
+  reservation expired first, and was charged then, only any difference is
+  charged.
 - **Renewal and expiry.** While the request process lives, a holder process
   renews its reservation every third of `spend_reservation_ttl_s` (default
   900 s), so a stream of any length keeps its hold. A reservation that expires
@@ -145,9 +151,12 @@ the request is forwarded and before the provider credential is resolved:
   exceeded by a price table that is wrong: a rate or a context window below the
   provider's. A model with tiered prices (a higher rate above some input size)
   must be priced at its highest tier.
-- Under a limit, an unknown outcome is charged at least its hold, usually more
-  than the provider bills: a client that abandons streams pays for the whole
-  window each time. Without a limit, a charged estimate may be more or less than
+- Under a limit, an unknown outcome is charged at least its hold or its
+  text-only bound, usually more than the provider bills. A request with an
+  image or a document, or a client that abandons such streams, pays for the
+  whole window each time. Before the text-only bound, one deployment's 23
+  timed-out text requests of about 7,700 tokens were each charged a 262,144-token
+  window: EUR 1.47 of a EUR 13.96 ledger whose provider invoice was EUR 12.46. Without a limit, a charged estimate may be more or less than
   the provider bills. Either way the ledger marks it with a `usage_estimated`
   audit entry.
 - If the audit entry for a charge cannot be written, the charge stands and an

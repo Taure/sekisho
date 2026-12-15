@@ -35,6 +35,9 @@ See ADR 0012.
 -define(BODY_TIMEOUT, 30_000).
 -define(MAX_HEAP, 16_777_216).
 -define(MAX_OUTPUT, 4096).
+%% Tokens a provider may add around a text request: chat template markers and
+%% tool-use instructions that are not in the body.
+-define(TEMPLATE_TOKENS, 2048).
 -define(MAX_N, 128).
 -define(MAX_LINE, 1_048_576).
 -define(SETTLE_TIMEOUT, 30_000).
@@ -469,7 +472,7 @@ do_request(Format, Op, Key, Model, Url, AuthHeaders, BodyMap) ->
     ensure_started(),
     Encoded = iolist_to_binary(json:encode(BodyMap)),
     Request = {binary_to_list(Url), http_headers(AuthHeaders), "application/json", Encoded},
-    Estimate = estimate(Op, BodyMap, Encoded),
+    Estimate = estimate(Format, Op, BodyMap, Encoded),
     Caller = self(),
     Tag = make_ref(),
     {Pid, Mon} = spawn_monitor(fun() ->
@@ -589,11 +592,47 @@ estimated(#{id := KeyId} = Key, Model, #{input := In, output := Out} = Estimate)
 %% Charged when the real usage is unknown: the request body's bytes divided by
 %% four as input, and the output cap as output. Embeddings produce no output.
 %% Marked `estimated`: under a spend limit it is charged at least what the
-%% request held (`sekisho_ledger:record/3`).
-estimate(chat, Body, Encoded) ->
-    (usage_map(byte_size(Encoded) div 4, max_output(Body, 0)))#{estimated => true};
-estimate(embeddings, _Body, Encoded) ->
+%% request held (`sekisho_ledger:record/3`). A text-only chat request also
+%% carries its `bound`, the most it can cost: a token per byte of its body, plus
+%% what the provider's chat template and tool instructions add, and its output
+%% cap. Under a limit it is then charged at least the lower of the hold and the
+%% bound, not the hold (ADR 0015).
+estimate(Format, chat, Body, Encoded) ->
+    Estimate = (usage_map(byte_size(Encoded) div 4, max_output(Body, 0)))#{estimated => true},
+    case text_only(Format, Body) of
+        true ->
+            Estimate#{
+                bound => usage_map(byte_size(Encoded) + ?TEMPLATE_TOKENS, max_output(Body, 0))
+            };
+        false ->
+            Estimate
+    end;
+estimate(_Format, embeddings, _Body, Encoded) ->
     (usage_map(byte_size(Encoded) div 4, 0))#{estimated => true}.
+
+%% Text costs at most a token per byte. Images and documents do not, and
+%% redacted thinking hides how much thinking it stands for.
+-spec text_only(binary(), map()) -> boolean().
+text_only(Format, Body) ->
+    System =
+        case maps:get(~"system", Body, []) of
+            List when is_list(List) -> List;
+            _ -> []
+        end,
+    Parts = System ++ lists:append([parts(M) || M <- messages(Body)]),
+    lists:all(fun(Part) -> text_part(Format, Part) end, Parts).
+
+parts(#{~"content" := Parts}) when is_list(Parts) -> Parts;
+parts(_Message) -> [].
+
+text_part(~"anthropic", #{~"type" := ~"tool_result", ~"content" := Inner}) when is_list(Inner) ->
+    lists:all(fun(Part) -> text_part(~"anthropic", Part) end, Inner);
+text_part(~"anthropic", #{~"type" := Type}) ->
+    lists:member(Type, [~"text", ~"tool_use", ~"tool_result", ~"thinking"]);
+text_part(_Format, #{~"type" := ~"text"}) ->
+    true;
+text_part(_Format, _Part) ->
+    false.
 
 %% Bounded retry on transport errors and retryable statuses (429, 5xx) with
 %% exponential backoff + jitter. The forward is an idempotent re-send of the same
@@ -644,7 +683,14 @@ away; the upstream request is cancelled and the partial usage accounted first
     cowboy_req:req().
 stream(Code, Headers, Spec, Req0) ->
     ensure_started(),
-    #{url := Url, auth_headers := AuthHeaders, body := Body, key := Key, model := Model} = Spec,
+    #{
+        format := Format,
+        url := Url,
+        auth_headers := AuthHeaders,
+        body := Body,
+        key := Key,
+        model := Model
+    } = Spec,
     Encoded = iolist_to_binary(json:encode(Body)),
     Request = {
         binary_to_list(Url),
@@ -657,12 +703,12 @@ stream(Code, Headers, Spec, Req0) ->
     _ = process_flag(trap_exit, true),
     case sekisho_http:request(Request, HttpOpts, AsyncOpts) of
         {ok, ReqId} ->
-            Estimate = estimate(chat, Body, Encoded),
+            Estimate = estimate(Format, chat, Body, Encoded),
             Guard = guard(ReqId, Key, Model, Estimate),
             await_first(ReqId, Code, Headers, Req0, Spec#{estimate => Estimate, guard => Guard});
         {error, Reason} ->
             ?LOG_ERROR(#{event => upstream_stream_failed, reason => reason_tag(Reason)}),
-            failed(Key, Model, estimate(chat, Body, Encoded), Reason),
+            failed(Key, Model, estimate(Format, chat, Body, Encoded), Reason),
             error_reply(Req0, 502, ~"upstream error")
     end.
 
@@ -767,7 +813,7 @@ settle(#{format := Format, key := Key, body := Body, guard := Guard} = Spec, Sse
     #{estimate := #{input := InEst} = Estimate} = Spec,
     Usage =
         try
-            sse_usage(Format, Body, InEst, Sse)
+            bounded(sse_usage(Format, Body, InEst, Sse), Estimate)
         catch
             Class:Reason ->
                 ?LOG_ERROR(#{
@@ -786,6 +832,14 @@ settle(#{format := Format, key := Key, body := Body, guard := Guard} = Spec, Sse
         demonitor(Mon, [flush]),
         ok
     end.
+
+%% A stream cut short may have reported part of its usage, so its bound is
+%% never below what it reported.
+bounded(#{estimated := true} = Usage, #{bound := #{input := BoundIn, output := BoundOut}}) ->
+    #{input := In, output := Out, cache_creation := Cc, cache_read := Cr} = Usage,
+    Usage#{bound => (usage_map(max(BoundIn, In + Cr), max(BoundOut, Out)))#{cache_creation => Cc}};
+bounded(Usage, _Estimate) ->
+    Usage.
 
 release(#{guard := Guard}) ->
     Guard ! {self(), release},

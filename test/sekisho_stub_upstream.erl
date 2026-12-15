@@ -229,6 +229,7 @@ json_ct() -> #{~"content-type" => ~"application/json"}.
 gateway_timeout(Body) ->
     try json:decode(Body) of
         #{~"model" := ~"timeout-claude"} -> true;
+        #{~"model" := ~"wide-timeout-claude"} -> true;
         _ -> false
     catch
         _:_ -> false
