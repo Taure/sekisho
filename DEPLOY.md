@@ -35,7 +35,7 @@ docker run -p 8080:8080 \
 | `SEKISHO_DB`, `SEKISHO_DB_HOST`, `SEKISHO_DB_PORT`, `SEKISHO_DB_USER`, `SEKISHO_DB_PASSWORD` | yes | Postgres connection. The password is read from the environment on each connection attempt, never written into `sys.config`. |
 | `SEKISHO_MASTER_KEY` | yes | 32-byte hex (or base64); encrypts provider creds at rest. Generate once, keep it. |
 | `SEKISHO_DB_CA_FILE` | yes | PEM file of the CA that signed the Postgres server certificate. |
-| `SEKISHO_ADMIN_TOKEN` | yes | bearer token guarding `/admin/*`. |
+| `SEKISHO_ADMIN_TOKEN` | yes | bearer token guarding `/admin/*`. At least 32 bytes, or the gateway refuses to boot (`admin_token_too_short` in the log): generate it with `openssl rand -hex 32`. |
 | `SEKISHO_READ_TOKEN` | no | bearer token for the read-only `GET /admin/keys`, `/admin/usage` and `/admin/audit` only. It cannot issue, revoke or create anything, nor run `/admin/audit/verify`, which loads the whole audit chain. At least 32 bytes, or it opens nothing: generate it with `openssl rand -hex 32`. Unset, only the admin token reads ([ADR 0006](docs/adr/0006-read-api.md)). |
 | `PORT` | no | listener port (default 8080). |
 | `RELEASE_COOKIE` | no | Erlang distribution cookie. Distribution and epmd listen on loopback only. Unset, the node picks a random cookie at start; set it (from a secret, at least 32 characters of `[0-9A-Za-z_]`) to use `bin/sekisho eval` in the container. Every container in the pod shares its loopback and so can reach distribution: run no untrusted sidecar, and do not share the node's `/tmp` with another container. |
