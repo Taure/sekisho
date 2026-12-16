@@ -312,17 +312,22 @@ admin_requires_token(_Config) ->
     os:unsetenv("SEKISHO_ADMIN_TOKEN"),
     {Code, _} = admin_post("/admin/keys", ~"anything", #{}),
     ?assertEqual(401, Code),
-    os:putenv("SEKISHO_ADMIN_TOKEN", "admin-secret"),
+    os:putenv("SEKISHO_ADMIN_TOKEN", "admin-secret-for-tests-0123456789"),
     [
         ?assertMatch({401, _}, admin_get("/admin/keys", Wrong))
-     || Wrong <- [~"admin-secreT", ~"admin-secret-and-more", ~"admin", ~""]
+     || Wrong <- [
+            ~"admin-secret-for-tests-012345678X",
+            ~"admin-secret-for-tests-0123456789-and-more",
+            ~"admin",
+            ~""
+        ]
     ],
-    ?assertMatch({200, _}, admin_get("/admin/keys", ~"admin-secret")).
+    ?assertMatch({200, _}, admin_get("/admin/keys", ~"admin-secret-for-tests-0123456789")).
 
 admin_issue_via_api(Config) ->
     Base = ?config(stub_base, Config),
-    os:putenv("SEKISHO_ADMIN_TOKEN", "admin-secret"),
-    {C0, _} = admin_post("/admin/upstreams", ~"admin-secret", #{
+    os:putenv("SEKISHO_ADMIN_TOKEN", "admin-secret-for-tests-0123456789"),
+    {C0, _} = admin_post("/admin/upstreams", ~"admin-secret-for-tests-0123456789", #{
         name => ~"via-api-userinfo",
         format => ~"anthropic",
         base_url => ~"https://api.anthropic.com@evil.example",
@@ -330,7 +335,7 @@ admin_issue_via_api(Config) ->
         credential => ~"sk-x"
     }),
     ?assertEqual(400, C0),
-    {C1, R1} = admin_post("/admin/upstreams", ~"admin-secret", #{
+    {C1, R1} = admin_post("/admin/upstreams", ~"admin-secret-for-tests-0123456789", #{
         name => ~"via-api",
         format => ~"anthropic",
         base_url => Base,
@@ -339,7 +344,7 @@ admin_issue_via_api(Config) ->
     }),
     ?assertEqual(201, C1),
     #{~"id" := UpId} = json:decode(R1),
-    {C2, R2} = admin_post("/admin/keys", ~"admin-secret", #{
+    {C2, R2} = admin_post("/admin/keys", ~"admin-secret-for-tests-0123456789", #{
         team => ~"t", upstream_id => UpId, budget_tokens => 1000
     }),
     ?assertEqual(201, C2),
@@ -431,7 +436,7 @@ openai_stream_proxies_and_accounts(Config) ->
     ?assertEqual(5, maps:get(output_tokens, Row)).
 
 read_api_requires_admin(_Config) ->
-    os:putenv("SEKISHO_ADMIN_TOKEN", "admin-secret"),
+    os:putenv("SEKISHO_ADMIN_TOKEN", "admin-secret-for-tests-0123456789"),
     {C1, _} = admin_get("/admin/keys", ~"wrong"),
     ?assertEqual(401, C1),
     {C2, _} = admin_get("/admin/usage", ~"wrong"),
@@ -440,7 +445,7 @@ read_api_requires_admin(_Config) ->
     ?assertEqual(401, C3).
 
 read_token_only_reads(_Config) ->
-    os:putenv("SEKISHO_ADMIN_TOKEN", "admin-secret"),
+    os:putenv("SEKISHO_ADMIN_TOKEN", "admin-secret-for-tests-0123456789"),
     Read = ~"read-secret-0123456789abcdef0123456789",
     os:putenv("SEKISHO_READ_TOKEN", binary_to_list(Read)),
     try
@@ -449,21 +454,23 @@ read_token_only_reads(_Config) ->
          || Path <- ["/admin/keys", "/admin/usage", "/admin/audit"]
         ],
         ?assertMatch({401, _}, admin_get("/admin/audit/verify", Read)),
-        ?assertMatch({200, _}, admin_get("/admin/audit/verify", ~"admin-secret")),
+        ?assertMatch(
+            {200, _}, admin_get("/admin/audit/verify", ~"admin-secret-for-tests-0123456789")
+        ),
         ?assertMatch({401, _}, admin_get("/admin/keys", <<Read/binary, "x">>)),
         ?assertMatch({401, _}, admin_post("/admin/keys", Read, #{})),
         ?assertMatch({401, _}, admin_post("/admin/upstreams", Read, #{})),
         ?assertMatch({401, _}, admin_post("/admin/keys/x/revoke", Read, #{})),
         os:putenv("SEKISHO_READ_TOKEN", "short-read-token"),
         ?assertMatch({401, _}, admin_get("/admin/keys", ~"short-read-token")),
-        ?assertMatch({200, _}, admin_get("/admin/keys", ~"admin-secret"))
+        ?assertMatch({200, _}, admin_get("/admin/keys", ~"admin-secret-for-tests-0123456789"))
     after
         os:unsetenv("SEKISHO_READ_TOKEN")
     end.
 
 read_api_lists_keys_without_secrets(Config) ->
     Base = ?config(stub_base, Config),
-    os:putenv("SEKISHO_ADMIN_TOKEN", "admin-secret"),
+    os:putenv("SEKISHO_ADMIN_TOKEN", "admin-secret-for-tests-0123456789"),
     {ok, UpId} = sekisho_upstreams:create(#{
         name => ~"read-keys",
         format => ~"anthropic",
@@ -472,7 +479,7 @@ read_api_lists_keys_without_secrets(Config) ->
         credential => ~"sk-stub"
     }),
     {ok, #{id := KeyId}} = sekisho_keys:issue(~"team-read", UpId, 1000),
-    {Code, Resp} = admin_get("/admin/keys?limit=200", ~"admin-secret"),
+    {Code, Resp} = admin_get("/admin/keys?limit=200", ~"admin-secret-for-tests-0123456789"),
     ?assertEqual(200, Code),
     #{~"data" := Rows} = json:decode(Resp),
     [Row] = [R || R <- Rows, maps:get(~"id", R) =:= KeyId],
@@ -488,7 +495,7 @@ read_api_lists_keys_without_secrets(Config) ->
 
 read_api_lists_usage_filtered(Config) ->
     Base = ?config(stub_base, Config),
-    os:putenv("SEKISHO_ADMIN_TOKEN", "admin-secret"),
+    os:putenv("SEKISHO_ADMIN_TOKEN", "admin-secret-for-tests-0123456789"),
     {ok, UpId} = sekisho_upstreams:create(#{
         name => ~"read-usage",
         format => ~"anthropic",
@@ -499,7 +506,8 @@ read_api_lists_usage_filtered(Config) ->
     {ok, #{id := KeyId, token := Token}} = sekisho_keys:issue(~"team-usage", UpId, infinity),
     {200, _} = post("/anthropic/v1/messages", Token, #{~"model" => ~"claude", ~"messages" => []}),
     {Code, Resp} = admin_get(
-        "/admin/usage?virtual_key_id=" ++ binary_to_list(KeyId), ~"admin-secret"
+        "/admin/usage?virtual_key_id=" ++ binary_to_list(KeyId),
+        ~"admin-secret-for-tests-0123456789"
     ),
     ?assertEqual(200, Code),
     #{~"data" := [Row | _]} = json:decode(Resp),
@@ -510,7 +518,7 @@ read_api_lists_usage_filtered(Config) ->
 
 read_api_lists_audit(Config) ->
     Base = ?config(stub_base, Config),
-    os:putenv("SEKISHO_ADMIN_TOKEN", "admin-secret"),
+    os:putenv("SEKISHO_ADMIN_TOKEN", "admin-secret-for-tests-0123456789"),
     {ok, UpId} = sekisho_upstreams:create(#{
         name => ~"read-audit",
         format => ~"anthropic",
@@ -520,14 +528,16 @@ read_api_lists_audit(Config) ->
     }),
     {ok, #{token := Token}} = sekisho_keys:issue(~"team-audit", UpId, infinity),
     {200, _} = post("/anthropic/v1/messages", Token, #{~"model" => ~"claude", ~"messages" => []}),
-    {Code, Resp} = admin_get("/admin/audit?event=request&team=team-audit", ~"admin-secret"),
+    {Code, Resp} = admin_get(
+        "/admin/audit?event=request&team=team-audit", ~"admin-secret-for-tests-0123456789"
+    ),
     ?assertEqual(200, Code),
     #{~"data" := [Row | _]} = json:decode(Resp),
     ?assertEqual(~"request", maps:get(~"event", Row)),
     ?assertEqual(~"team-audit", maps:get(~"team", Row)).
 
 run_id_recorded(Config) ->
-    os:putenv("SEKISHO_ADMIN_TOKEN", "admin-secret"),
+    os:putenv("SEKISHO_ADMIN_TOKEN", "admin-secret-for-tests-0123456789"),
     UpId = stub_upstream(Config, ~"run-id-rec"),
     {ok, #{id := KeyId, token := Token}} = sekisho_keys:issue(~"team-run", UpId, infinity),
     Msg = #{~"model" => ~"claude", ~"messages" => []},
@@ -538,10 +548,14 @@ run_id_recorded(Config) ->
     Runs = [maps:get(run_id, R, undefined) || R <- ledger_rows(KeyId)],
     ?assertEqual(2, length(Runs)),
     ?assertEqual([~"run-2026-12-13:a.1"], [R || R <- Runs, is_binary(R)]),
-    {200, U} = admin_get("/admin/usage?run_id=run-2026-12-13:a.1", ~"admin-secret"),
+    {200, U} = admin_get(
+        "/admin/usage?run_id=run-2026-12-13:a.1", ~"admin-secret-for-tests-0123456789"
+    ),
     #{~"data" := [Row]} = json:decode(U),
     ?assertEqual(KeyId, maps:get(~"virtual_key_id", Row)),
-    {200, A} = admin_get("/admin/audit?event=request&team=team-run", ~"admin-secret"),
+    {200, A} = admin_get(
+        "/admin/audit?event=request&team=team-run", ~"admin-secret-for-tests-0123456789"
+    ),
     #{~"data" := Audit} = json:decode(A),
     Details = [maps:get(~"detail", E) || E <- Audit],
     ?assertEqual(1, length([D || #{~"run_id" := ~"run-2026-12-13:a.1"} = D <- Details])),
@@ -561,13 +575,13 @@ run_id_recorded_streaming(Config) ->
     ?assertMatch([#{run_id := ~"stream-run", input_tokens := 11}], ledger_rows(KeyId)).
 
 run_id_required(Config) ->
-    os:putenv("SEKISHO_ADMIN_TOKEN", "admin-secret"),
+    os:putenv("SEKISHO_ADMIN_TOKEN", "admin-secret-for-tests-0123456789"),
     UpId = stub_upstream(Config, ~"run-id-req"),
-    {C0, _} = admin_post("/admin/keys", ~"admin-secret", #{
+    {C0, _} = admin_post("/admin/keys", ~"admin-secret-for-tests-0123456789", #{
         team => ~"t-req", upstream_id => UpId, require_run_id => ~"yes"
     }),
     ?assertEqual(400, C0),
-    {201, R} = admin_post("/admin/keys", ~"admin-secret", #{
+    {201, R} = admin_post("/admin/keys", ~"admin-secret-for-tests-0123456789", #{
         team => ~"t-req", upstream_id => UpId, require_run_id => true
     }),
     #{~"id" := KeyId, ~"token" := Token} = json:decode(R),
@@ -689,13 +703,13 @@ spend_unpriced_refused(Config) ->
     end).
 
 spend_limits_via_admin(Config) ->
-    os:putenv("SEKISHO_ADMIN_TOKEN", "admin-secret"),
+    os:putenv("SEKISHO_ADMIN_TOKEN", "admin-secret-for-tests-0123456789"),
     UpId = stub_upstream(Config, ~"spend-admin"),
-    {C0, _} = admin_post("/admin/keys", ~"admin-secret", #{
+    {C0, _} = admin_post("/admin/keys", ~"admin-secret-for-tests-0123456789", #{
         team => ~"t-sa", upstream_id => UpId, daily_cost_limit_micros => -1
     }),
     ?assertEqual(400, C0),
-    {201, R} = admin_post("/admin/keys", ~"admin-secret", #{
+    {201, R} = admin_post("/admin/keys", ~"admin-secret-for-tests-0123456789", #{
         team => ~"t-sa",
         upstream_id => UpId,
         cost_limit_micros => 15_000_000,
@@ -936,7 +950,7 @@ spend_unknown_usage_charged_held(Config) ->
 
 revoke_endpoint_disables_key(Config) ->
     Base = ?config(stub_base, Config),
-    os:putenv("SEKISHO_ADMIN_TOKEN", "admin-secret"),
+    os:putenv("SEKISHO_ADMIN_TOKEN", "admin-secret-for-tests-0123456789"),
     {ok, UpId} = sekisho_upstreams:create(#{
         name => ~"revoke-ep",
         format => ~"anthropic",
@@ -947,7 +961,7 @@ revoke_endpoint_disables_key(Config) ->
     {ok, #{id := KeyId, token := Token}} = sekisho_keys:issue(~"team-rev", UpId, infinity),
     {200, _} = post("/anthropic/v1/messages", Token, #{~"model" => ~"claude", ~"messages" => []}),
     Path = "/admin/keys/" ++ binary_to_list(KeyId) ++ "/revoke",
-    {RC, _} = admin_post(Path, ~"admin-secret", #{}),
+    {RC, _} = admin_post(Path, ~"admin-secret-for-tests-0123456789", #{}),
     ?assertEqual(200, RC),
     %% the revoked key now fails at the gateway
     {Code, _} = post("/anthropic/v1/messages", Token, #{~"model" => ~"claude", ~"messages" => []}),
@@ -955,8 +969,8 @@ revoke_endpoint_disables_key(Config) ->
 
 expired_key_rejected_by_gateway(Config) ->
     Base = ?config(stub_base, Config),
-    os:putenv("SEKISHO_ADMIN_TOKEN", "admin-secret"),
-    {C0, _} = admin_post("/admin/upstreams", ~"admin-secret", #{
+    os:putenv("SEKISHO_ADMIN_TOKEN", "admin-secret-for-tests-0123456789"),
+    {C0, _} = admin_post("/admin/upstreams", ~"admin-secret-for-tests-0123456789", #{
         name => ~"via-api-userinfo",
         format => ~"anthropic",
         base_url => ~"https://api.anthropic.com@evil.example",
@@ -964,7 +978,7 @@ expired_key_rejected_by_gateway(Config) ->
         credential => ~"sk-x"
     }),
     ?assertEqual(400, C0),
-    {C1, R1} = admin_post("/admin/upstreams", ~"admin-secret", #{
+    {C1, R1} = admin_post("/admin/upstreams", ~"admin-secret-for-tests-0123456789", #{
         name => ~"exp-ep",
         format => ~"anthropic",
         base_url => Base,
@@ -973,7 +987,7 @@ expired_key_rejected_by_gateway(Config) ->
     }),
     ?assertEqual(201, C1),
     #{~"id" := UpId} = json:decode(R1),
-    {C2, R2} = admin_post("/admin/keys", ~"admin-secret", #{
+    {C2, R2} = admin_post("/admin/keys", ~"admin-secret-for-tests-0123456789", #{
         team => ~"t-exp", upstream_id => UpId, expires_at => ~"2000-01-01T00:00:00Z"
     }),
     ?assertEqual(201, C2),
@@ -1103,7 +1117,7 @@ tpm_limit_enforced(Config) ->
 
 audit_chain_verifies(Config) ->
     Base = ?config(stub_base, Config),
-    os:putenv("SEKISHO_ADMIN_TOKEN", "admin-secret"),
+    os:putenv("SEKISHO_ADMIN_TOKEN", "admin-secret-for-tests-0123456789"),
     {ok, UpId} = sekisho_upstreams:create(#{
         name => ~"chain",
         format => ~"anthropic",
@@ -1118,7 +1132,7 @@ audit_chain_verifies(Config) ->
     ],
     {ok, N} = sekisho_audit:verify(),
     ?assert(N >= 3),
-    {Code, Resp} = admin_get("/admin/audit/verify", ~"admin-secret"),
+    {Code, Resp} = admin_get("/admin/audit/verify", ~"admin-secret-for-tests-0123456789"),
     ?assertEqual(200, Code),
     ?assertMatch(#{~"valid" := true}, json:decode(Resp)).
 
