@@ -731,26 +731,3 @@ text_only_test_() ->
     ],
     [?_assert(sekisho_gateway:text_only(B)) || B <- Text] ++
         [?_assertNot(sekisho_gateway:text_only(B)) || B <- Window].
-
-seen_input_test_() ->
-    Seen = fun(Chunks) ->
-        lists:map(
-            fun(C) -> maps:get(input, maps:get(seen, C), none) end,
-            scan_all(Chunks, sse_scan_start())
-        )
-    end,
-    Start =
-        ~"data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":900,\"cache_read_input_tokens\":50}}}\n",
-    Bad = ~"data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":\"x\"}}}\n",
-    [
-        ?_assertEqual([{900, 0, 50}], Seen([Start])),
-        ?_assertEqual([{900, 0, 50}, none], Seen([Start, Bad]))
-    ].
-
-sse_scan_start() -> sekisho_gateway:sse_new().
-
-scan_all([], _Sse) ->
-    [];
-scan_all([C | Rest], Sse) ->
-    Next = sekisho_gateway:sse_scan(~"anthropic", C, Sse),
-    [Next | scan_all(Rest, Next)].

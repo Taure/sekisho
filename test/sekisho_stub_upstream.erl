@@ -11,7 +11,7 @@ init(Req0, State) ->
         case {is_stream(Body), flood(Body), field(~"sekisho_test_logprobs", Body)} of
             {true, true, _} -> stream_flood(Req1);
             {true, false, N} when is_integer(N) -> stream_logprobs(N, Req1);
-            {true, false, _} -> stream_sse(Path, slow_key(Body), Req1);
+            {true, false, _} -> stream_sse(Path, Body, Req1);
             {false, _, _} -> json_reply(Path, Body, Req1)
         end,
     {ok, Req, State}.
@@ -182,12 +182,12 @@ transient_fail(Body) ->
         _:_ -> false
     end.
 
-stream_sse(Path, SlowKey, Req0) ->
+stream_sse(Path, Body, Req0) ->
     Req = cowboy_req:stream_reply(200, #{~"content-type" => ~"text/event-stream"}, Req0),
     %% two chunks, to exercise the gateway's chunk relay loop
     {Head, Tail} = sse(Path),
-    ok = cowboy_req:stream_body(Head, nofin, Req),
-    hold(SlowKey, Req),
+    ok = cowboy_req:stream_body(start(Head, Body), nofin, Req),
+    hold(slow_key(Body), Req),
     ok = cowboy_req:stream_body(Tail, fin, Req),
     Req.
 
@@ -211,6 +211,29 @@ ping(Key, Req, N) ->
     after 100 ->
         ok = cowboy_req:stream_body(~"event: ping\ndata: {\"type\":\"ping\"}\n\n", nofin, Req),
         ping(Key, Req, N - 1)
+    end.
+
+%% `sekisho_test_cache` adds prompt-cache counters to `message_start`;
+%% `sekisho_test_bad_start` follows it with a second start whose count is not a
+%% count, which clears the input the gateway has seen.
+start(Head, Body) ->
+    Cached =
+        case wants_cache(Body) of
+            true ->
+                binary:replace(
+                    Head,
+                    ~"\"input_tokens\":11,",
+                    ~"\"input_tokens\":11,\"cache_creation_input_tokens\":30,\"cache_read_input_tokens\":120,"
+                );
+            false ->
+                Head
+        end,
+    case binary:match(Body, ~"sekisho_test_bad_start") of
+        nomatch ->
+            Cached;
+        _ ->
+            <<Cached/binary,
+                "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":\"x\"}}}\n\n">>
     end.
 
 sse(~"/v1/messages") ->
