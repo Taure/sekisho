@@ -187,6 +187,7 @@ stream_sse(Path, Body, Req0) ->
     %% two chunks, to exercise the gateway's chunk relay loop
     {Head, Tail} = sse(Path),
     ok = cowboy_req:stream_body(start(Head, Body), nofin, Req),
+    bad_start(Body, Req),
     hold(slow_key(Body), Req),
     ok = cowboy_req:stream_body(Tail, fin, Req),
     Req.
@@ -213,9 +214,7 @@ ping(Key, Req, N) ->
         ping(Key, Req, N - 1)
     end.
 
-%% `sekisho_test_cache` adds prompt-cache counters to `message_start`;
-%% `sekisho_test_bad_start` follows it with a second start whose count is not a
-%% count, which clears the input the gateway has seen.
+%% `sekisho_test_cache` adds prompt-cache counters to `message_start`.
 start(Head, Body) ->
     Cached =
         case wants_cache(Body) of
@@ -228,12 +227,24 @@ start(Head, Body) ->
             false ->
                 Head
         end,
+    Cached.
+
+%% A second start whose count is not a count, in its own chunk after the first
+%% has been relayed: it clears the input the gateway has seen.
+bad_start(Body, Req) ->
     case binary:match(Body, ~"sekisho_test_bad_start") of
         nomatch ->
-            Cached;
+            ok;
         _ ->
-            <<Cached/binary,
-                "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":\"x\"}}}\n\n">>
+            %% httpc holds a chunk that came with the headers until the next
+            %% packet: the ping releases the first start on its own.
+            ok = cowboy_req:stream_body(~"event: ping\ndata: {\"type\":\"ping\"}\n\n", nofin, Req),
+            timer:sleep(300),
+            cowboy_req:stream_body(
+                ~"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":\"x\"}}}\n\n",
+                nofin,
+                Req
+            )
     end.
 
 sse(~"/v1/messages") ->
