@@ -64,6 +64,10 @@
     spend_reservation_released/1,
     spend_streaming_charged/1,
     spend_n_multiplies_worst_case/1,
+    spend_hold_sized_by_request/1,
+    spend_hold_window_unless_text/1,
+    upstream_timeout_configurable/1,
+    spend_hold_sized_openai/1,
     spend_server_tools_refused/1,
     spend_default_price_not_enough/1,
     spend_invalid_global_fails_closed/1,
@@ -152,6 +156,10 @@ all() ->
         spend_reservation_released,
         spend_streaming_charged,
         spend_n_multiplies_worst_case,
+        spend_hold_sized_by_request,
+        spend_hold_window_unless_text,
+        upstream_timeout_configurable,
+        spend_hold_sized_openai,
         spend_server_tools_refused,
         spend_default_price_not_enough,
         spend_invalid_global_fails_closed,
@@ -779,6 +787,120 @@ spend_streaming_charged(Config) ->
         {Code, _CT2, Body} = post_stream("/anthropic/v1/messages", Token, Msg),
         ?assertEqual({429, ~"key"}, {Code, maps:get(~"limit", json:decode(Body))})
     end).
+
+%% A model with a million-token window would hold far more than this limit, but
+%% the request is small: its hold is its bytes plus the template margin, so it is
+%% admitted. A request whose bytes push the hold past the limit is refused.
+spend_hold_sized_by_request(Config) ->
+    with_spend_pricing(fun() ->
+        UpId = stub_upstream(Config, ~"spend-sized"),
+        {ok, #{token := Token}} =
+            sekisho_keys:issue(~"team-spend", UpId, infinity, #{cost_limit_micros => 5_000_000}),
+        Small = (spend_msg())#{~"model" => ~"wide-claude"},
+        ?assertMatch({200, _}, post("/anthropic/v1/messages", Token, Small)),
+        Big = Small#{
+            ~"messages" => [#{~"role" => ~"user", ~"content" => binary:copy(~"x", 2_000)}]
+        },
+        ?assertEqual(
+            {429, ~"key"},
+            begin
+                {Code, Body} = post("/anthropic/v1/messages", Token, Big),
+                {Code, maps:get(~"limit", json:decode(Body))}
+            end
+        )
+    end).
+
+%% Without `request_sized_hold`, or with an image, a document, thinking or a
+%% deeply nested tool schema, a request holds the whole window again.
+spend_hold_window_unless_text(Config) ->
+    with_spend_pricing(fun() ->
+        UpId = stub_upstream(Config, ~"spend-window"),
+        {ok, #{token := Token}} =
+            sekisho_keys:issue(~"team-spend", UpId, infinity, #{cost_limit_micros => 5_000_000}),
+        Small = (spend_msg())#{~"model" => ~"wide-claude"},
+        Refused = fun(Body) ->
+            {Code, Resp} = post("/anthropic/v1/messages", Token, Body),
+            {Code, maps:get(~"limit", json:decode(Resp), none)}
+        end,
+        Image = #{
+            ~"type" => ~"image",
+            ~"source" => #{~"type" => ~"url", ~"url" => ~"https://example.com/a.png"}
+        },
+        Thinking = #{~"type" => ~"thinking", ~"thinking" => ~"x", ~"signature" => ~"s"},
+        Document = #{
+            ~"type" => ~"document",
+            ~"source" => #{~"type" => ~"url", ~"url" => ~"https://example.com/a.pdf"}
+        },
+        Deep = nested(40),
+        [
+            ?assertEqual({429, ~"key"}, Refused(Body))
+         || Body <- [
+                Small#{~"model" => ~"wide-plain"},
+                Small#{~"messages" => [#{~"role" => ~"user", ~"content" => [Image]}]},
+                Small#{~"messages" => [#{~"role" => ~"assistant", ~"content" => [Thinking]}]},
+                Small#{~"messages" => [#{~"role" => ~"user", ~"content" => [Document]}]},
+                Small#{
+                    ~"tools" => [
+                        #{
+                            ~"name" => ~"t",
+                            ~"input_schema" => #{~"type" => ~"object", ~"default" => Deep}
+                        }
+                    ]
+                }
+            ]
+        ],
+        ?assertMatch({200, _}, post("/anthropic/v1/messages", Token, Small))
+    end).
+
+spend_hold_sized_openai(Config) ->
+    with_spend_pricing(fun() ->
+        {ok, UpId} = sekisho_upstreams:create(#{
+            name => ~"spend-sized-oa",
+            format => ~"openai",
+            base_url => ?config(stub_base, Config),
+            auth_mode => ~"api_key",
+            credential => ~"sk-stub"
+        }),
+        {ok, #{token := Token}} =
+            sekisho_keys:issue(~"team-spend", UpId, infinity, #{cost_limit_micros => 5_000_000}),
+        Call = #{
+            ~"id" => ~"c1",
+            ~"type" => ~"function",
+            ~"function" => #{~"name" => ~"f", ~"arguments" => ~"{}"}
+        },
+        Body = #{
+            ~"model" => ~"wide-claude",
+            ~"max_tokens" => 10,
+            ~"messages" => [
+                #{~"role" => ~"user", ~"content" => ~"hi"},
+                #{~"role" => ~"assistant", ~"content" => null, ~"tool_calls" => [Call]},
+                #{~"role" => ~"tool", ~"tool_call_id" => ~"c1", ~"content" => ~"ok"}
+            ]
+        },
+        ?assertMatch({200, _}, post("/openai/v1/chat/completions", Token, Body)),
+        Audio = Body#{
+            ~"messages" => [
+                #{~"role" => ~"assistant", ~"content" => ~"x", ~"audio" => #{~"id" => ~"a1"}}
+            ]
+        },
+        ?assertMatch({429, _}, post("/openai/v1/chat/completions", Token, Audio))
+    end).
+
+upstream_timeout_configurable(Config) ->
+    UpId = stub_upstream(Config, ~"timeout-cfg"),
+    {ok, #{token := Token}} = sekisho_keys:issue(~"team-t", UpId, infinity, #{}),
+    Msg = #{~"model" => ~"slow-claude", ~"messages" => [], ~"max_tokens" => 10},
+    try
+        ok = application:set_env(sekisho, upstream_timeout_ms, 100),
+        ?assertMatch({502, _}, post("/anthropic/v1/messages", Token, Msg)),
+        ok = application:set_env(sekisho, upstream_timeout_ms, ~"oops"),
+        ?assertMatch({200, _}, post("/anthropic/v1/messages", Token, Msg))
+    after
+        application:unset_env(sekisho, upstream_timeout_ms)
+    end.
+
+nested(0) -> [];
+nested(N) -> [nested(N - 1)].
 
 %% n = 3 triples the output part of the worst case: 3 x 10 output tokens plus
 %% the input pushes it past a limit one choice would fit in.
@@ -1979,6 +2101,8 @@ with_spend_pricing(Fun) ->
         ~"slow-claude" => Rates,
         ~"timeout-claude" => Rates,
         ~"garbage-claude" => Rates#{context_tokens => 100},
+        ~"wide-claude" => Rates#{context_tokens => 1_000_000, request_sized_hold => true},
+        ~"wide-plain" => Rates#{context_tokens => 1_000_000},
         ~"m" => Rates
     }),
     try

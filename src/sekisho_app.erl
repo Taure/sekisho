@@ -11,6 +11,7 @@ start(_StartType, _StartArgs) ->
         ok ->
             ok = sekisho_spend:check_config(),
             ok = sekisho_pricing:check_config(),
+            ok = sekisho_gateway:check_config(),
             case sekisho_admin_auth:check_config() of
                 ok -> start_with_proxy();
                 {error, _} = Err -> Err
