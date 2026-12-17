@@ -19,6 +19,7 @@ routes(_Environment) ->
                 {"/openai/v1/embeddings", fun sekisho_openai_controller:embeddings/1, #{
                     methods => [post]
                 }},
+                {"/v1/limits", fun sekisho_limits_controller:show/1, #{methods => [get]}},
                 {"/admin/upstreams", fun sekisho_admin_controller:create_upstream/1, #{
                     methods => [post]
                 }},

@@ -69,6 +69,13 @@ Read-only reporting (compliance evidence, no secrets ever returned):
 All reads support `?limit=` (1..200, default 50) and `?offset=`, newest first.
 See [ADR 0006](docs/adr/0006-read-api.md).
 
+A virtual key can read what remains of its own spend limits with
+`GET /v1/limits` (optional `x-sekisho-run-id` for the run limit): each of
+`key`, `daily` and `run` that is set, with `limit_micros`, `committed_micros`
+and `remaining_micros`. `daily` resets at 00:00 UTC; `key` and `run` never
+reset. The gateway-wide limit is not shown. See
+[ADR 0018](docs/adr/0018-key-reads-its-limits.md).
+
 ## Status
 
 v0.1. See [docs/adr/0001-gateway-security-model.md](docs/adr/0001-gateway-security-model.md)

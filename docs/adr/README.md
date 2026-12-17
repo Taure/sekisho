@@ -35,3 +35,4 @@ a merged ADR - supersede it.
 | [0015](0015-spend-limits.md) | Spend limits in currency |
 | [0016](0016-outbound-proxy.md) | Outbound calls through an HTTP proxy |
 | [0017](0017-request-sized-hold.md) | A text-only chat request can be held by its size |
+| [0018](0018-key-reads-its-limits.md) | A key reads what remains of its own spend limits |

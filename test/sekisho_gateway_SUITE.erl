@@ -57,6 +57,8 @@
     invalid_run_id_rejected/1,
     spend_limit_key/1,
     spend_limit_daily/1,
+    limits_remaining/1,
+    limits_refused/1,
     spend_limit_run/1,
     spend_limit_global/1,
     spend_unpriced_refused/1,
@@ -150,6 +152,8 @@ all() ->
         invalid_run_id_rejected,
         spend_limit_key,
         spend_limit_daily,
+        limits_remaining,
+        limits_refused,
         spend_limit_run,
         spend_limit_global,
         spend_unpriced_refused,
@@ -640,6 +644,109 @@ spend_limit_key(Config) ->
             [#{detail := #{~"limit" := ~"key"}} | _], audit_rows(~"spend_limit_exceeded", KeyId)
         )
     end).
+
+%% ADR 0018: a key reads what remains of its own limits, never the global one.
+limits_remaining(Config) ->
+    with_spend_pricing(fun() ->
+        application:set_env(sekisho, spend_limit_micros, 1_000_000),
+        try
+            UpId = stub_upstream(Config, ~"limits"),
+            {ok, #{token := Token}} =
+                sekisho_keys:issue(~"team-limits", UpId, infinity, #{
+                    cost_limit_micros => 100_000,
+                    daily_cost_limit_micros => 50_000,
+                    run_cost_limit_micros => 40_000
+                }),
+            Run = [{"x-sekisho-run-id", "run-1"}],
+            ?assertMatch({200, _}, post("/anthropic/v1/messages", Token, spend_msg(), Run)),
+            ?assertEqual(
+                [
+                    #{
+                        ~"scope" => ~"key",
+                        ~"limit_micros" => 100_000,
+                        ~"committed_micros" => 18_000,
+                        ~"remaining_micros" => 82_000
+                    },
+                    #{
+                        ~"scope" => ~"daily",
+                        ~"limit_micros" => 50_000,
+                        ~"committed_micros" => 18_000,
+                        ~"remaining_micros" => 32_000
+                    },
+                    #{
+                        ~"scope" => ~"run",
+                        ~"limit_micros" => 40_000,
+                        ~"committed_micros" => 18_000,
+                        ~"remaining_micros" => 22_000
+                    }
+                ],
+                limits(Token, Run)
+            ),
+            ?assertMatch(
+                [_, _, #{~"scope" := ~"run", ~"remaining_micros" := 40_000}], limits(Token, [])
+            ),
+            {ok, _} = sekisho_repo:query(
+                ~"UPDATE sekisho_usage_ledger SET cost_micros = 90_000 WHERE run_id = 'run-1'", []
+            ),
+            ?assertMatch(
+                [
+                    #{~"scope" := ~"key", ~"remaining_micros" := 82_000},
+                    #{~"scope" := ~"daily", ~"remaining_micros" := 0},
+                    #{~"scope" := ~"run", ~"committed_micros" := 90_000, ~"remaining_micros" := 0}
+                ],
+                limits(Token, Run)
+            ),
+            ?assertMatch(
+                [_, _, #{~"scope" := ~"run", ~"committed_micros" := 0}],
+                limits(Token, [{"x-sekisho-run-id", "run-2"}])
+            ),
+            {ok, #{token := Other}} =
+                sekisho_keys:issue(~"team-other", UpId, infinity, #{run_cost_limit_micros => 40_000}),
+            ?assertEqual(
+                [
+                    #{
+                        ~"scope" => ~"run",
+                        ~"limit_micros" => 40_000,
+                        ~"committed_micros" => 0,
+                        ~"remaining_micros" => 40_000
+                    }
+                ],
+                limits(Other, Run)
+            )
+        after
+            application:unset_env(sekisho, spend_limit_micros)
+        end
+    end).
+
+limits_refused(Config) ->
+    UpId = stub_upstream(Config, ~"limits-refused"),
+    {ok, #{id := PlainId, token := Plain}} = sekisho_keys:issue(~"team-limits", UpId, infinity),
+    ?assertEqual([], limits(Plain, [])),
+    [?assertMatch({200, _}, limits_get(Plain, [])) || _ <- lists:seq(1, 59)],
+    ?assertMatch({429, _}, limits_get(Plain, [])),
+    ok = sekisho_keys:revoke(PlainId),
+    ?assertMatch({401, _}, limits_get(Plain, [])),
+    {ok, #{token := Expired}} =
+        sekisho_keys:issue(~"team-limits", UpId, infinity, #{
+            expires_at => {{2020, 1, 1}, {0, 0, 0}}
+        }),
+    ?assertMatch({401, _}, limits_get(Expired, [])),
+    {ok, #{token := Token}} = sekisho_keys:issue(~"team-limits", UpId, infinity, #{rpm_limit => 0}),
+    ?assertMatch({401, _}, limits_get(~"sk-sekisho-x-y", [])),
+    ?assertMatch({400, _}, limits_get(Token, [{"x-sekisho-run-id", "a b"}])),
+    ?assertMatch({429, _}, limits_get(Token, [])).
+
+limits(Token, Extra) ->
+    {200, Body} = limits_get(Token, Extra),
+    #{~"limits" := Limits} = json:decode(Body),
+    Limits.
+
+limits_get(Token, Extra) ->
+    Url = "http://127.0.0.1:8080/v1/limits",
+    Headers = [{"authorization", "Bearer " ++ binary_to_list(Token)} | Extra],
+    {ok, {{_, Code, _}, _H, Resp}} =
+        httpc:request(get, {Url, Headers}, [], [{body_format, binary}]),
+    {Code, Resp}.
 
 spend_limit_daily(Config) ->
     with_spend_pricing(fun() ->

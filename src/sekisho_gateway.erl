@@ -14,7 +14,7 @@ See ADR 0012.
 
 -include_lib("kernel/include/logger.hrl").
 
--export([forward/3, stream/4, check_config/0]).
+-export([forward/3, stream/4, limits/1, check_config/0]).
 %% Pure helpers, exported for unit tests.
 -export([limited_request/4, unserved/1, unsent/1]).
 -export([key_from_headers/1, run_id/2, target_url/6, rewrite_body/4, usage/3, usage_only/1]).
@@ -39,6 +39,7 @@ See ADR 0012.
 -define(MAX_LINE, 1_048_576).
 -define(SETTLE_TIMEOUT, 30_000).
 -define(IS_COUNT(N), (is_integer(N) andalso N >= 0)).
+-define(LIMITS_RPM, 60).
 %% A present non-count makes the whole usage unreadable, so it is charged high,
 %% never as 0.
 -define(IS_OPT_COUNT(K, M),
@@ -57,6 +58,44 @@ forward(Lane, Op, Req) ->
             case run_id(cowboy_req:headers(Req), Key) of
                 {ok, RunId} -> admit(Lane, Op, Key#{run_id => RunId}, Req);
                 {error, Message} -> bad_request(Message)
+            end
+    end.
+
+-doc """
+`GET /v1/limits`: the calling key's own spend limits and what remains of each
+(`sekisho_spend:remaining/1`). An optional `x-sekisho-run-id` measures the run
+limit for that run. Counts against the key's request rate. See ADR 0018.
+""".
+-spec limits(cowboy_req:req()) -> result().
+limits(Req) ->
+    case authenticate(Req) of
+        {error, _} ->
+            {status, 401, json_headers(), json(#{error => ~"invalid api key"})};
+        {ok, Key} ->
+            case run_id(cowboy_req:headers(Req), #{}) of
+                {ok, RunId} -> read_limits(Key#{run_id => RunId});
+                {error, Message} -> bad_request(Message)
+            end
+    end.
+
+%% Limit reads have their own bucket, capped even for a key with no request
+%% rate, so a body-less read cannot be looped to hold the database pool.
+read_limits(#{id := KeyId} = Key) ->
+    Cap =
+        case maps:get(rpm_limit, Key, undefined) of
+            N when is_integer(N) -> min(N, ?LIMITS_RPM);
+            _ -> ?LIMITS_RPM
+        end,
+    case sekisho_ratelimit:allow_request(<<KeyId/binary, ":limits">>, Cap) of
+        {error, _} ->
+            {status, 429, json_headers(), json(#{error => ~"rate limit exceeded"})};
+        ok ->
+            case sekisho_spend:remaining(Key) of
+                {ok, Limits} ->
+                    {status, 200, json_headers(), json(#{limits => Limits})};
+                {error, Reason} ->
+                    ?LOG_ERROR(#{event => limits_read_failed, reason => reason_tag(Reason)}),
+                    {status, 503, json_headers(), json(#{error => ~"limits unavailable"})}
             end
     end.
 

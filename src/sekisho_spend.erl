@@ -37,7 +37,7 @@ request with an error.
 
 -include_lib("kernel/include/logger.hrl").
 
--export([applies/1, reserve/3, release/1, check_config/0]).
+-export([applies/1, reserve/3, release/1, remaining/1, check_config/0]).
 
 -type scope() :: key | daily | run | global.
 
@@ -70,6 +70,51 @@ request with an error.
     """
 ).
 -define(DEFAULT_TTL_S, 900).
+
+-doc """
+The key's own spend limits (`key`, `daily`, `run`), each with what is
+committed against it (spent plus held by requests in flight) and what remains.
+`run` is measured for the key's `run_id`; without one it is the whole limit, as
+for a run not yet started. The gateway-wide limit is left out: what remains of
+it would tell a key holder what every other key has spent. See ADR 0018.
+""".
+-spec remaining(map()) ->
+    {ok, [
+        #{
+            scope := key | daily | run,
+            limit_micros := non_neg_integer(),
+            committed_micros := non_neg_integer(),
+            remaining_micros := non_neg_integer()
+        }
+    ]}
+    | {error, term()}.
+remaining(Key) ->
+    Own = [Limit || {Scope, _} = Limit <- limits(Key), Scope =/= global],
+    try
+        remaining(Own, Key, [])
+    catch
+        Class:Reason -> {error, {Class, reason(Reason)}}
+    end.
+
+remaining([], _Key, Acc) ->
+    {ok, lists:reverse(Acc)};
+remaining([{Scope, Limit} | Rest], Key, Acc) ->
+    case committed_now(Scope, Key) of
+        {ok, Committed} ->
+            Entry = #{
+                scope => Scope,
+                limit_micros => Limit,
+                committed_micros => Committed,
+                remaining_micros => max(0, Limit - Committed)
+            },
+            remaining(Rest, Key, [Entry | Acc]);
+        {error, _} = Err ->
+            Err
+    end.
+
+committed_now(run, #{run_id := RunId} = Key) when is_binary(RunId) -> committed(run, Key);
+committed_now(run, _Key) -> {ok, 0};
+committed_now(Scope, Key) -> committed(Scope, Key).
 
 -doc "True when any spend limit applies to requests made with `Key`.".
 -spec applies(map()) -> boolean().
