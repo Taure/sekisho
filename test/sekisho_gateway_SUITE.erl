@@ -34,6 +34,7 @@
     unauthenticated_body_not_read/1,
     disconnect_accounts_and_cancels/1,
     killed_stream_still_accounted/1,
+    killed_stream_cleared_input_estimated/1,
     accounting_failure_still_limits/1,
     long_model_rejected/1,
     lane_get_not_allowed/1,
@@ -126,6 +127,7 @@ all() ->
         unauthenticated_body_not_read,
         disconnect_accounts_and_cancels,
         killed_stream_still_accounted,
+        killed_stream_cleared_input_estimated,
         accounting_failure_still_limits,
         long_model_rejected,
         lane_get_not_allowed,
@@ -1521,7 +1523,8 @@ killed_stream_still_accounted(Config) ->
         ~"messages" => [],
         ~"stream" => true,
         ~"max_tokens" => 100,
-        ~"sekisho_test_slow_key" => ~"kill"
+        ~"sekisho_test_slow_key" => ~"kill",
+        ~"sekisho_test_cache" => true
     },
     {ok, Sock} = gen_tcp:connect("127.0.0.1", 8080, [binary, {active, false}]),
     try
@@ -1532,12 +1535,41 @@ killed_stream_still_accounted(Config) ->
         [Pid] = streaming(),
         exit(Pid, kill),
         [Row] = wait_for(fun() -> ledger_rows(KeyId) end),
-        %% nothing the stream reported survives the kill: input is estimated
-        ?assertEqual(byte_size(Body) div 4, maps:get(input_tokens, Row)),
+        %% the input message_start reported survives the kill (sekisho#41)
+        ?assertNotEqual(11, byte_size(Body) div 4),
+        ?assertEqual(11, maps:get(input_tokens, Row)),
+        ?assertEqual(30, maps:get(cache_creation_tokens, Row)),
+        ?assertEqual(120, maps:get(cache_read_tokens, Row)),
         ?assertEqual(100, maps:get(output_tokens, Row)),
         ?assertMatch(
             [_], wait_for(fun() -> ets:lookup(sekisho_stub_state, {closed, ~"kill"}) end)
         )
+    after
+        gen_tcp:close(Sock)
+    end.
+
+%% A later start whose count is not a count clears the input seen, so a kill
+%% charges the estimate again.
+killed_stream_cleared_input_estimated(Config) ->
+    UpId = stub_upstream(Config, ~"stub-killed-bad"),
+    {ok, #{id := KeyId, token := Token}} = sekisho_keys:issue(~"team-kill-bad", UpId, infinity),
+    BodyMap = #{
+        ~"model" => ~"claude",
+        ~"messages" => [],
+        ~"stream" => true,
+        ~"max_tokens" => 100,
+        ~"sekisho_test_slow_key" => ~"kill-bad",
+        ~"sekisho_test_bad_start" => true
+    },
+    {ok, Sock} = gen_tcp:connect("127.0.0.1", 8080, [binary, {active, false}]),
+    try
+        Body = iolist_to_binary(json:encode(BodyMap)),
+        ok = gen_tcp:send(Sock, request(~"/anthropic/v1/messages", Token, Body)),
+        _ = recv_until(Sock, ~"\"x\"", <<>>),
+        [Pid] = streaming(),
+        exit(Pid, kill),
+        [Row] = wait_for(fun() -> ledger_rows(KeyId) end),
+        ?assertEqual(byte_size(Body) div 4, maps:get(input_tokens, Row))
     after
         gen_tcp:close(Sock)
     end.

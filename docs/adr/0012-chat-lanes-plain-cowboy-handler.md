@@ -108,13 +108,20 @@ paths gets a 405 with `allow: POST`.
   durable before `fin`. If the guard gets the request process's `'DOWN'`
   first, it cancels the upstream request and charges an estimate computed
   before the stream began: the request body's bytes divided by four as input
-  and the output cap times `n` as output. Messages between two processes
+  and the output cap times `n` as output. Input counters the stream has
+  already reported (Anthropic `message_start`) replace the estimated input:
+  the request process sends them to the guard whenever they change, before
+  relaying the chunk, so a killed stream is charged the provider's input count
+  as a settled one is (sekisho#41). Under a spend limit the charge is still
+  floored at the hold. Messages between two processes
   arrive in order, so usage sent just before a kill is seen before the
   `'DOWN'`. There is no window in which a stream is charged twice or not at
   all. An upstream error status before the stream starts releases the guard
-  without a charge. The guard holds the key row, the model and that estimate,
-  never the request body or the upstream credential.
-- The guard does not receive the upstream chunks itself (httpc `{stream, Pid}`
+  without a charge. The guard holds the key row, the model, that estimate and
+  the reported input counters, never the request body or the upstream
+  credential.
+- The guard does not receive the upstream chunks themselves, only the input
+  counters when they change (httpc `{stream, Pid}`
   pointed at the guard, which would forward them). That would let it charge the
   output actually generated rather than the cap, but it adds a hop to every
   chunk and a second process whose crash ends the stream. The cap is an upper
