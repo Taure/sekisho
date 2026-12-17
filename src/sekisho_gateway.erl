@@ -786,8 +786,10 @@ stream_failed(Spec, Reason) ->
 relay(ReqId, Req, #{format := Format} = Spec, Sse) ->
     receive
         {http, {ReqId, stream, Chunk}} ->
+            Sse1 = sse_scan(Format, Chunk, Sse),
+            ok = seen_input(Spec, Sse, Sse1),
             ok = cowboy_req:stream_body(Chunk, nofin, Req),
-            relay(ReqId, Req, Spec, sse_scan(Format, Chunk, Sse));
+            relay(ReqId, Req, Spec, Sse1);
         {http, {ReqId, stream_end, _Hdrs}} ->
             %% Account before fin, so usage is durable before the client sees the
             %% stream complete.
@@ -816,27 +818,53 @@ disconnected(ReqId, Spec, Sse, Why) ->
     settle(Spec, Sse),
     exit(Why).
 
+%% Tell the guard when the input counters the stream reported change, before
+%% the chunk is relayed: a request process killed while relaying it is then
+%% still charged the provider's count.
+seen_input(#{guard := Guard}, #{seen := Before}, #{seen := After}) ->
+    case {maps:get(input, Before, none), maps:get(input, After, none)} of
+        {Same, Same} ->
+            ok;
+        {_, Input} ->
+            Guard ! {self(), seen_input, Input},
+            ok
+    end.
+
 %% The guard is the only writer of a stream's usage. The request process sends
 %% it the usage to charge; if the request process dies first (a client that
 %% stops reading leaves it blocked in `cowboy_req:stream_body/3` until Cowboy
 %% kills it), the guard cancels the upstream request and charges the estimate
-%% made before the stream started. Messages from one process arrive in order,
-%% so usage sent before a kill is seen before the 'DOWN'. It holds the key row,
-%% the model and the estimate, never the request body or the upstream credential.
+%% made before the stream started, with the input counters the stream already
+%% reported in place of the estimated input, as `sse_usage/4` would. Messages
+%% from one process arrive in order, so anything sent before a kill is seen
+%% before the 'DOWN'. It holds the key row, the model, the estimate and those
+%% counters, never the request body or the upstream credential.
 guard(ReqId, Key, Model, Estimate) ->
     Owner = self(),
     spawn(fun() ->
         Ref = monitor(process, Owner),
-        receive
-            {Owner, usage, Usage} ->
-                account(Key, Model, Usage);
-            {Owner, release} ->
-                sekisho_spend:release(Key);
-            {'DOWN', Ref, process, Owner, _} ->
-                ok = sekisho_http:cancel_request(ReqId),
-                account(Key, Model, Estimate)
-        end
+        guard_loop(
+            #{owner => Owner, ref => Ref, req => ReqId, key => Key, model => Model}, Estimate, none
+        )
     end).
+
+guard_loop(#{owner := Owner, ref := Ref} = G, Estimate, Seen) ->
+    receive
+        {Owner, seen_input, Input} ->
+            guard_loop(G, Estimate, Input);
+        {Owner, usage, Usage} ->
+            account(maps:get(key, G), maps:get(model, G), Usage);
+        {Owner, release} ->
+            sekisho_spend:release(maps:get(key, G));
+        {'DOWN', Ref, process, Owner, _} ->
+            ok = sekisho_http:cancel_request(maps:get(req, G)),
+            account(maps:get(key, G), maps:get(model, G), with_input(Estimate, Seen))
+    end.
+
+with_input(Estimate, none) ->
+    Estimate;
+with_input(Estimate, {In, Cc, Cr}) ->
+    Estimate#{input := In, cache_creation := Cc, cache_read := Cr}.
 
 %% Hand the usage to the guard and wait for it to finish writing.
 settle(#{format := Format, key := Key, body := Body, guard := Guard} = Spec, Sse) ->

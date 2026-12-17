@@ -1532,8 +1532,9 @@ killed_stream_still_accounted(Config) ->
         [Pid] = streaming(),
         exit(Pid, kill),
         [Row] = wait_for(fun() -> ledger_rows(KeyId) end),
-        %% nothing the stream reported survives the kill: input is estimated
-        ?assertEqual(byte_size(Body) div 4, maps:get(input_tokens, Row)),
+        %% the input message_start reported survives the kill (sekisho#41)
+        ?assertNotEqual(11, byte_size(Body) div 4),
+        ?assertEqual(11, maps:get(input_tokens, Row)),
         ?assertEqual(100, maps:get(output_tokens, Row)),
         ?assertMatch(
             [_], wait_for(fun() -> ets:lookup(sekisho_stub_state, {closed, ~"kill"}) end)
