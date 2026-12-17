@@ -115,6 +115,14 @@ The two chat lanes are served by a Cowboy middleware listed in
 `sys.config` must keep that list, `sekisho_stream_handler` first, or
 `/anthropic/v1/messages` and `/openai/v1/chat/completions` answer 404.
 
+A model call may take up to `{sekisho, [{upstream_timeout_ms, N}]}` (default
+120,000 ms), for a whole stream as well as a single reply; a call abandoned at
+the timeout is charged its estimate. A custom `sys.config` keeps Cowboy's
+`idle_timeout` above it and sets `reset_idle_timeout_on_send => true` in
+`cowboy_configuration`'s `options`, or Cowboy closes slow calls and long
+streams first (its own default is 60 s). See
+[ADR 0017](docs/adr/0017-request-sized-hold.md).
+
 To record per-request cost, set a per-model price table (micros per one million
 tokens) in the release config; unpriced models record at cost 0 and are logged
 (see [ADR 0008](docs/adr/0008-cost-in-currency.md)). Cached prompt tokens are
@@ -141,7 +149,10 @@ Whenever a spend limit applies, a model without its own price entry is refused
 (a `default` entry is not enough, and the entry needs all four rates and
 `context_tokens`, the model's context window: each request holds its whole
 window at the dearest of its input and cache rates plus its output cap until it
-is charged; an entry with `cache_read` 0 and a non-zero input rate is refused
+is charged, except a text-only chat request on a model whose entry sets
+`request_sized_hold => true`, which holds its own bytes plus 4,096 tokens
+instead (ADR 0017; set it only after checking the model's template and
+tokenizer against the provider's token counts); an entry with `cache_read` 0 and a non-zero input rate is refused
 too), and so
 are output caps that are not positive integers, request fields the gateway
 cannot price (such as `service_tier`, `modalities`, `prediction`) and

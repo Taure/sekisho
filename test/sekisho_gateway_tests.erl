@@ -673,3 +673,61 @@ limited_request_test() ->
             undefined -> application:unset_env(sekisho, pricing)
         end
     end.
+
+nest(0) -> #{};
+nest(N) -> #{~"a" => nest(N - 1)}.
+
+msg(M) -> #{~"messages" => [M]}.
+
+text_only_test_() ->
+    Call = #{
+        ~"id" => ~"c1",
+        ~"type" => ~"function",
+        ~"function" => #{~"name" => ~"f", ~"arguments" => ~"{}"}
+    },
+    Text = [
+        msg(#{~"role" => ~"user", ~"content" => ~"hi"}),
+        msg(#{~"role" => ~"assistant", ~"content" => null, ~"tool_calls" => [Call]}),
+        msg(#{~"role" => ~"assistant", ~"tool_calls" => [Call]}),
+        msg(#{~"role" => ~"assistant", ~"content" => ~"x", ~"audio" => null}),
+        msg(#{~"role" => ~"tool", ~"tool_call_id" => ~"c1", ~"content" => ~"ok"}),
+        msg(#{~"role" => ~"user", ~"content" => [#{~"type" => ~"text", ~"text" => ~"hi"}]}),
+        msg(#{
+            ~"role" => ~"user",
+            ~"content" => [
+                #{
+                    ~"type" => ~"tool_result",
+                    ~"tool_use_id" => ~"t",
+                    ~"content" => [#{~"type" => ~"text", ~"text" => ~"x"}]
+                }
+            ]
+        }),
+        msg(#{
+            ~"role" => ~"assistant",
+            ~"content" => [#{~"type" => ~"tool_use", ~"id" => ~"t", ~"input" => nest(31)}]
+        }),
+        #{~"messages" => [], ~"system" => [#{~"type" => ~"text", ~"text" => ~"s"}]},
+        #{~"messages" => [], ~"tools" => [nest(31)]},
+        #{~"messages" => [], ~"response_format" => nest(32)}
+    ],
+    Window = [
+        msg(#{~"role" => ~"assistant", ~"content" => ~"x", ~"audio" => #{~"id" => ~"a1"}}),
+        msg(#{~"role" => ~"user", ~"content" => [#{~"type" => ~"image_url"}]}),
+        msg(#{~"role" => ~"user", ~"content" => [#{~"type" => ~"file"}]}),
+        msg(#{~"role" => ~"user", ~"content" => [#{~"type" => ~"document"}]}),
+        msg(#{~"role" => ~"assistant", ~"content" => [#{~"type" => ~"thinking"}]}),
+        msg(#{
+            ~"role" => ~"user",
+            ~"content" => [#{~"type" => ~"tool_result", ~"content" => [#{~"type" => ~"image"}]}]
+        }),
+        msg(#{
+            ~"role" => ~"assistant",
+            ~"content" => [#{~"type" => ~"tool_use", ~"id" => ~"t", ~"input" => nest(33)}]
+        }),
+        #{~"messages" => [], ~"system" => [#{~"type" => ~"image"}]},
+        #{~"messages" => [], ~"system" => null},
+        #{~"messages" => [], ~"tools" => [nest(32)]},
+        #{~"messages" => [], ~"response_format" => nest(33)}
+    ],
+    [?_assert(sekisho_gateway:text_only(B)) || B <- Text] ++
+        [?_assertNot(sekisho_gateway:text_only(B)) || B <- Window].

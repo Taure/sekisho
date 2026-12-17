@@ -14,12 +14,12 @@ See ADR 0012.
 
 -include_lib("kernel/include/logger.hrl").
 
--export([forward/3, stream/4]).
+-export([forward/3, stream/4, check_config/0]).
 %% Pure helpers, exported for unit tests.
 -export([limited_request/4, unserved/1, unsent/1]).
 -export([key_from_headers/1, run_id/2, target_url/6, rewrite_body/4, usage/3, usage_only/1]).
 -export([sse_new/0, sse_scan/3, sse_usage/4, reason_tag/1, streamed/0]).
--export([valid_model/3]).
+-export([valid_model/3, text_only/1]).
 -export([upstream_error_body/2, retryable/1]).
 
 -export_type([result/0]).
@@ -28,7 +28,7 @@ See ADR 0012.
     {status, cowboy:http_status(), cowboy:http_headers(), binary()}
     | {stream, cowboy:http_status(), cowboy:http_headers(), map()}.
 
--define(TIMEOUT, 120_000).
+-define(UPSTREAM_TIMEOUT, 120_000).
 -define(MAX_BODY, 33_554_432).
 -define(BODY_CHUNK, 1_048_576).
 -define(BODY_PERIOD, 15_000).
@@ -206,9 +206,10 @@ forward_authorized(Lane, Op, Key, BodyMap) ->
     end.
 
 %% Spend limits (ADR 0015) are enforced before the credential is resolved. The
-%% request's worst case - its model's whole context window as input plus its
-%% output cap - is held against every limit until the request is charged, so
-%% neither one request nor many in flight can run past a limit.
+%% request's worst case - its model's whole context window as input (or, for a
+%% text-only request on an opted-in model, its size; ADR 0017) plus its output
+%% cap - is held against every limit until the request is charged, so neither
+%% one request nor many in flight can run past a limit.
 spend(Format, Op, Key, Model, BodyMap) ->
     case sekisho_spend:applies(Key) of
         false -> {ok, Key};
@@ -223,11 +224,64 @@ spend_limited(Format, Op, Key, Model, BodyMap) ->
                     chat -> {1, max_output(output_cap(Format, Op, BodyMap), 0)};
                     embeddings -> {inputs(BodyMap), 0}
                 end,
-            spend_reserved(Key, Model, sekisho_pricing:worst_case_micros(Model, Inputs, Output));
+            spend_reserved(Key, Model, worst_case(Op, Model, BodyMap, Inputs, Output));
         {refuse, Event, Message} ->
             spend_audit(Event, Key, Model, #{}),
             bad_request(Message)
     end.
+
+%% A text-only chat request may be held by its size (ADR 0017); anything else,
+%% and every embeddings request, holds whole windows as before.
+worst_case(chat, Model, BodyMap, Inputs, Output) ->
+    case sekisho_pricing:sized_hold(Model) andalso text_only(BodyMap) of
+        true ->
+            Bytes = byte_size(iolist_to_binary(json:encode(BodyMap))),
+            sekisho_pricing:chat_worst_case_micros(Model, Bytes, Output);
+        false ->
+            sekisho_pricing:worst_case_micros(Model, Inputs, Output)
+    end;
+worst_case(embeddings, Model, _BodyMap, Inputs, Output) ->
+    sekisho_pricing:worst_case_micros(Model, Inputs, Output).
+
+-doc """
+Whether a chat request's input is plain text a token never covers less than a
+byte of: every message's content is text, tool calls or tool results of those,
+no message carries a stored-audio reference, and its tools and response format
+nest at most 32 levels, so a template that indents them cannot multiply their
+size. Images, documents, files and thinking blocks (billed on an opaque
+signature) are not, and fall back to the window hold.
+""".
+-spec text_only(map()) -> boolean().
+text_only(Body) ->
+    lists:all(fun text_message/1, messages(Body)) andalso
+        text_system(maps:get(~"system", Body, ~"")) andalso
+        not too_deep(maps:get(~"tools", Body, []), 0) andalso
+        not too_deep(maps:get(~"response_format", Body, #{}), 0).
+
+text_message(#{~"audio" := Audio}) when Audio =/= null -> false;
+text_message(#{~"content" := Parts}) when is_list(Parts) -> lists:all(fun text_part/1, Parts);
+text_message(#{~"content" := Content}) -> is_binary(Content) orelse Content =:= null;
+text_message(Message) -> is_map(Message).
+
+text_system(System) when is_binary(System) -> true;
+text_system(Blocks) when is_list(Blocks) -> lists:all(fun text_part/1, Blocks);
+text_system(_System) -> false.
+
+text_part(#{~"type" := ~"tool_result", ~"content" := Inner}) when is_list(Inner) ->
+    lists:all(fun text_part/1, Inner);
+text_part(#{~"type" := ~"tool_use"} = Part) ->
+    not too_deep(maps:get(~"input", Part, #{}), 0);
+text_part(#{~"type" := Type}) ->
+    lists:member(Type, [~"text", ~"tool_result"]);
+text_part(_Part) ->
+    false.
+
+too_deep(Value, Depth) when Depth > 32 -> is_map(Value) orelse is_list(Value);
+too_deep(Map, Depth) when is_map(Map) ->
+    lists:any(fun(V) -> too_deep(V, Depth + 1) end, maps:values(Map));
+too_deep(List, Depth) when is_list(List) -> lists:any(fun(V) -> too_deep(V, Depth + 1) end, List);
+too_deep(_Value, _Depth) ->
+    false.
 
 -doc """
 Whether a request can be priced in advance, which a spend limit needs: a model
@@ -454,6 +508,28 @@ output_caps(Body) ->
     Caps = maps:with([~"max_tokens", ~"max_completion_tokens"], Body),
     [N || N <- maps:values(Caps), is_integer(N), N > 0].
 
+%% How long a model call may take, or a stream may go quiet, before it is
+%% abandoned and charged its estimate: `upstream_timeout_ms`, default 120 s.
+%% An invalid value is logged once, at boot, by `check_config/0`.
+upstream_timeout() ->
+    case application:get_env(sekisho, upstream_timeout_ms) of
+        {ok, N} when is_integer(N), N > 0, N =< 4294967295 -> N;
+        _ -> ?UPSTREAM_TIMEOUT
+    end.
+
+-doc "Log, once at boot, an `upstream_timeout_ms` that is set but not usable.".
+-spec check_config() -> ok.
+check_config() ->
+    case application:get_env(sekisho, upstream_timeout_ms) of
+        {ok, N} when is_integer(N), N > 0, N =< 4294967295 ->
+            ok;
+        undefined ->
+            ok;
+        {ok, Bad} ->
+            ?LOG_ERROR(#{event => invalid_upstream_timeout, value => Bad}),
+            ok
+    end.
+
 default_max_output() ->
     case application:get_env(sekisho, default_max_output_tokens) of
         {ok, N} when is_integer(N), N > 0 -> N;
@@ -486,7 +562,7 @@ do_request(Format, Op, Key, Model, Url, AuthHeaders, BodyMap) ->
     end.
 
 request(Format, Op, Key, Model, Estimate, Request) ->
-    HttpOpts = [{timeout, ?TIMEOUT}, {ssl, sekisho_http:ssl_opts()}],
+    HttpOpts = [{timeout, upstream_timeout()}, {ssl, sekisho_http:ssl_opts()}],
     case request_with_retries(Request, HttpOpts, 1) of
         {ok, {{_, Code, _}, _RespHeaders, RespBody}} when Code >= 200, Code < 300 ->
             account(Key, Model, response_usage(Format, Op, Key, Model, Estimate, RespBody)),
@@ -652,7 +728,7 @@ stream(Code, Headers, Spec, Req0) ->
         "application/json",
         Encoded
     },
-    HttpOpts = [{timeout, ?TIMEOUT}, {ssl, sekisho_http:ssl_opts()}],
+    HttpOpts = [{timeout, upstream_timeout()}, {ssl, sekisho_http:ssl_opts()}],
     AsyncOpts = [{sync, false}, {stream, self}, {body_format, binary}],
     _ = process_flag(trap_exit, true),
     case sekisho_http:request(Request, HttpOpts, AsyncOpts) of
@@ -684,7 +760,7 @@ await_first(ReqId, Code, Headers, Req0, Spec) ->
             error_reply(Req0, 502, ~"upstream error");
         {'EXIT', _, Why} ->
             disconnected(ReqId, Spec, sse_new(), Why)
-    after ?TIMEOUT ->
+    after upstream_timeout() ->
         %% The provider may have been generating all along: charge the estimate.
         ok = sekisho_http:cancel_request(ReqId),
         settle(Spec, sse_new()),
@@ -725,7 +801,7 @@ relay(ReqId, Req, #{format := Format} = Spec, Sse) ->
             Req;
         {'EXIT', _, Why} ->
             disconnected(ReqId, Spec, Sse, Why)
-    after ?TIMEOUT ->
+    after upstream_timeout() ->
         ok = sekisho_http:cancel_request(ReqId),
         settle(Spec, Sse),
         ok = cowboy_req:stream_body(<<>>, fin, Req),

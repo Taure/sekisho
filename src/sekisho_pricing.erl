@@ -25,15 +25,27 @@ request is logged - so a missing price never blocks or mis-charges a forward, it
 is just visibly unpriced.
 
 Under a spend limit (ADR 0015) a model also needs `context_tokens`, its context
-window: the worst case of a request is its whole window as input, since the
-input a request costs cannot be known from its size.
+window, the most input any request can cost. A model whose entry also has
+`request_sized_hold => true` may hold a text-only chat request by its size
+instead (ADR 0017): see `chat_worst_case_micros/3`. Set it only after checking
+the model's chat template and tokenizer against the provider's token counts.
 """.
 
 -include_lib("kernel/include/logger.hrl").
 
--export([cost_micros/2, priced/1, worst_case_micros/3, check_config/0]).
+-export([
+    cost_micros/2,
+    priced/1,
+    sized_hold/1,
+    worst_case_micros/3,
+    chat_worst_case_micros/3,
+    check_config/0
+]).
 
 -define(PER_MILLION, 1_000_000).
+%% Tokens a provider's chat template and tool preamble may add beyond the
+%% request's own bytes (ADR 0017).
+-define(PROMPT_MARGIN, 4096).
 
 -doc "Cost of a usage map for a model, in micros (0 when the model is unpriced).".
 -spec cost_micros(binary(), sekisho_ledger:usage()) -> non_neg_integer().
@@ -79,12 +91,49 @@ worst_case_micros(Model, Inputs, Output) ->
         #{
             Model := #{
                 context_tokens := Ctx, input := I, output := O, cache_creation := C, cache_read := R
-            }
+            } = Rates
         } when
             is_integer(Ctx), is_integer(I), is_integer(O), is_integer(C), is_integer(R)
         ->
-            InputRate = dearest(I, dearest(C, R)),
-            (Inputs * Ctx * InputRate + Output * O + ?PER_MILLION - 1) div ?PER_MILLION
+            worst_case(Rates, Inputs * Ctx, Output)
+    end.
+
+worst_case(#{input := I, output := O, cache_creation := C, cache_read := R}, Input, Output) ->
+    InputRate = dearest(I, dearest(C, R)),
+    (Input * InputRate + Output * O + ?PER_MILLION - 1) div ?PER_MILLION.
+
+-doc "True when `Model`'s price entry sets `request_sized_hold => true` (ADR 0017).".
+-spec sized_hold(binary()) -> boolean().
+sized_hold(Model) ->
+    case application:get_env(sekisho, pricing, #{}) of
+        #{Model := #{request_sized_hold := true}} -> true;
+        _ -> false
+    end.
+
+-doc """
+The most a text-only chat request of `Bytes` encoded bytes for `Model` can cost,
+with `Output` output tokens, in micros, rounded up. For a model whose entry has
+`request_sized_hold => true` the input is at most the bytes plus a margin for the
+chat template, never more than the context window; for any other model it is the
+whole window, as in `worst_case_micros/3`. The caller decides that the request
+is text only. Only for a model `priced/1` accepts. See ADR 0017.
+""".
+-spec chat_worst_case_micros(binary(), non_neg_integer(), non_neg_integer()) -> non_neg_integer().
+chat_worst_case_micros(Model, Bytes, Output) ->
+    case application:get_env(sekisho, pricing, #{}) of
+        #{
+            Model := #{
+                context_tokens := Ctx, input := I, output := O, cache_creation := C, cache_read := R
+            } = Rates
+        } when
+            is_integer(Ctx), is_integer(I), is_integer(O), is_integer(C), is_integer(R)
+        ->
+            Input =
+                case maps:get(request_sized_hold, Rates, false) of
+                    true -> min(Ctx, Bytes + ?PROMPT_MARGIN);
+                    _ -> Ctx
+                end,
+            worst_case(Rates, Input, Output)
     end.
 
 -doc """
@@ -99,6 +148,10 @@ check_config() ->
             _ = [
                 ?LOG_ERROR(#{event => cache_read_free, model => Model})
              || Model := #{input := I, cache_read := R} <- Table, free_cache_read(I, R)
+            ],
+            _ = [
+                ?LOG_ERROR(#{event => request_sized_hold_invalid, model => Model})
+             || Model := #{request_sized_hold := V} <- Table, not is_boolean(V)
             ],
             ok;
         _ ->

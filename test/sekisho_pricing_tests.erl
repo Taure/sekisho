@@ -125,6 +125,33 @@ worst_case_test() ->
         end
     ).
 
+%% A chat request holds its bytes plus 4096 tokens of template margin as input,
+%% never more than the window.
+chat_worst_case_test() ->
+    Rates = #{
+        input => 2_000_000,
+        output => 6_000_000,
+        cache_creation => 2_500_000,
+        cache_read => 200_000,
+        context_tokens => 128_000
+    },
+    Table = #{~"m" => Rates#{request_sized_hold => true}, ~"plain" => Rates},
+    with_pricing(Table, fun() ->
+        ?assertEqual(
+            sekisho_pricing:worst_case_micros(~"plain", 1, 10_000),
+            sekisho_pricing:chat_worst_case_micros(~"plain", 20_000, 10_000)
+        ),
+        ?assertEqual(
+            (20_000 + 4096) * 5 div 2 + 60_000,
+            sekisho_pricing:chat_worst_case_micros(~"m", 20_000, 10_000)
+        ),
+        ?assertEqual(4096 * 5 div 2, sekisho_pricing:chat_worst_case_micros(~"m", 0, 0)),
+        ?assertEqual(
+            sekisho_pricing:worst_case_micros(~"m", 1, 10_000),
+            sekisho_pricing:chat_worst_case_micros(~"m", 1_000_000, 10_000)
+        )
+    end).
+
 missing_cache_rates_charge_input_test() ->
     Table = #{~"m" => #{input => 1_000_000, output => 0}},
     with_pricing(Table, fun() ->

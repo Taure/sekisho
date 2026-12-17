@@ -37,7 +37,10 @@ the request is forwarded and before the provider credential is resolved:
   refuses every request. A global value that is set but is not a non-negative
   integer (a string or float from a templated config, a negative number) counts
   as `0` and is logged, so a typo stops spend instead of lifting the limit.
-- **Worst case.** A request's worst case is its model's whole context window as
+- **Worst case.** (Amended by ADR 0017: for a text-only chat request on a model
+  whose price entry sets `request_sized_hold`, the input part is the request's
+  bytes plus a margin, capped at the window.) A request's worst
+  case is its model's whole context window as
   input, at the dearest of the input, cache-write and cache-read rates (amended
   by ADR 0005, 2026-12-14), plus its output cap
   (ADR 0012's output cap, so every chat request has one) times its `n`. An

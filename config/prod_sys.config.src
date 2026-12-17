@@ -17,6 +17,10 @@
         {environment, prod},
         {cowboy_configuration, #{
             port => ${PORT},
+            %% Above the 120 s upstream timeout, so a slow model call is not
+            %% cut off at Cowboy's 60 s default; reset on send, so a stream that
+            %% keeps sending is not cut off either.
+            options => #{compress => true, idle_timeout => 150000, reset_idle_timeout_on_send => true},
             middleware_handlers => [
                 sekisho_stream_handler,
                 nova_router,
