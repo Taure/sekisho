@@ -43,3 +43,6 @@ temp(Contents) ->
     ok = filelib:ensure_dir(Path),
     ok = file:write_file(Path, Contents),
     Path.
+
+prep_stop_outside_shutdown_test() ->
+    ?assertEqual(state, sekisho_app:prep_stop(state)).
