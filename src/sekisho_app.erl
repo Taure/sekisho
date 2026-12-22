@@ -3,7 +3,7 @@
 
 -include_lib("kernel/include/logger.hrl").
 
--export([start/2, stop/1]).
+-export([start/2, prep_stop/1, stop/1]).
 -export([db_tls/1]).
 
 start(_StartType, _StartArgs) ->
@@ -31,6 +31,17 @@ start_with_proxy() ->
             ?LOG_ERROR(#{event => proxy_unusable, variable => Variable}),
             Err
     end.
+
+%% OTP stops sekisho before nova, so without this its tree is gone while Nova still
+%% accepts requests. Only on node shutdown: `nova:drain/0` leaves the listeners
+%% stopped, which would break a suite that stops and restarts sekisho.
+-spec prep_stop(term()) -> term().
+prep_stop(State) ->
+    case init:get_status() of
+        {stopping, _} -> ok = nova:drain();
+        _ -> ok
+    end,
+    State.
 
 stop(_State) ->
     ok.
