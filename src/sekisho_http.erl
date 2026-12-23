@@ -143,7 +143,7 @@ routable(Url, {proxied, NoProxy}) ->
     case uri_string:parse(Url) of
         #{scheme := Scheme, host := Host} ->
             lists:member(Host, NoProxy) orelse
-                (string:lowercase(Scheme) =:= "https" andalso inet_parse:domain(Host));
+                (string:equal(Scheme, "https", true) andalso inet_parse:domain(Host));
         _ ->
             false
     end.
@@ -210,9 +210,9 @@ proxy(Url) ->
             not is_map_key(query, Parts),
             not is_map_key(fragment, Parts)
         ->
-            case {string:lowercase(Scheme), host(Host)} of
-                {"http", true} -> {ok, {Host, Port}};
-                _ -> error
+            case string:equal(Scheme, "http", true) andalso host(Host) of
+                true -> {ok, {Host, Port}};
+                false -> error
             end;
         _ ->
             error

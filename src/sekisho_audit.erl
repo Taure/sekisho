@@ -34,7 +34,7 @@ this module (the no-body-retention guarantee). See ADR 0011.
     detail => map()
 }.
 
--spec start_link() -> {ok, pid()}.
+-spec start_link() -> gen_server:start_ret().
 start_link() ->
     gen_server:start_link({local, ?MODULE}, ?MODULE, [], []).
 

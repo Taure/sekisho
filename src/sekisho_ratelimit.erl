@@ -21,7 +21,7 @@ one-minute buckets keyed by `SystemSeconds div 60`.
 -define(TABLE, sekisho_ratelimit).
 -define(PRUNE_INTERVAL_MS, 120_000).
 
--spec start_link() -> {ok, pid()}.
+-spec start_link() -> gen_server:start_ret().
 start_link() ->
     gen_server:start_link({local, ?MODULE}, ?MODULE, [], []).
 

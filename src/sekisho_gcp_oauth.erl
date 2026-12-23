@@ -9,7 +9,7 @@ service account's private key, and exchange the assertion at the account's
 decrypted upstream credential; it is never logged.
 """.
 
--export([fetch_token/1, claims/2, build_assertion/1]).
+-export([fetch_token/1, grant/2, claims/2, build_assertion/1]).
 
 -define(SCOPE, ~"https://www.googleapis.com/auth/cloud-platform").
 -define(GRANT, "urn:ietf:params:oauth:grant-type:jwt-bearer").
@@ -24,20 +24,37 @@ token. Returns the token and its absolute expiry (epoch seconds).
 fetch_token(Sa) ->
     ensure_started(),
     TokenUri = binary_to_list(maps:get(~"token_uri", Sa)),
-    Assertion = build_assertion(Sa),
-    Form = uri_string:compose_query([
-        {"grant_type", ?GRANT}, {"assertion", binary_to_list(Assertion)}
-    ]),
+    [_ | _] =
+        Form = uri_string:compose_query([
+            {"grant_type", ?GRANT}, {"assertion", binary_to_list(build_assertion(Sa))}
+        ]),
     Request = {TokenUri, [], "application/x-www-form-urlencoded", Form},
     HttpOpts = [{timeout, ?TIMEOUT}, {ssl, sekisho_http:ssl_opts()}],
     case sekisho_http:request(Request, HttpOpts, [{body_format, binary}]) of
-        {ok, {{_, 200, _}, _Hdrs, Body}} ->
-            #{~"access_token" := Token, ~"expires_in" := ExpiresIn} = json:decode(Body),
-            {ok, Token, erlang:system_time(second) + ExpiresIn};
+        {ok, {{_, 200, _}, _Hdrs, Body}} when is_binary(Body) ->
+            grant(Body, erlang:system_time(second));
         {ok, {{_, Code, _}, _Hdrs, Body}} ->
             {error, {token_endpoint, Code, Body}};
         {error, Reason} ->
             {error, Reason}
+    end.
+
+-doc """
+The token and its absolute expiry from a token endpoint's 200 body, received at
+`Now`. A body that is not a token grant is refused without echoing it, since it
+may still hold a token. Pure.
+""".
+-spec grant(binary(), integer()) -> {ok, binary(), integer()} | {error, term()}.
+grant(Body, Now) ->
+    try json:decode(Body) of
+        #{~"access_token" := Token, ~"expires_in" := ExpiresIn} when
+            is_binary(Token), is_integer(ExpiresIn)
+        ->
+            {ok, Token, Now + ExpiresIn};
+        _ ->
+            {error, {token_endpoint, invalid_grant}}
+    catch
+        error:_ -> {error, {token_endpoint, invalid_grant}}
     end.
 
 -doc "The signed JWT assertion for a service-account key. Pure.".
