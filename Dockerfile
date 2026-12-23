@@ -1,5 +1,5 @@
 # Build the prod release as a self-contained OCI image (deploy anywhere).
-FROM erlang:29@sha256:e5e4ee4c610cd1fa96eeaa1f907b92d2a1afb539bbcf269d9364f65efd6971eb AS build
+FROM erlang:29.2.1@sha256:21ba1edeafb3266afd5e0f95c30bcb41823e9767e8cf78053a7d1efb778baa90 AS build
 WORKDIR /src
 COPY rebar.config rebar.lock ./
 RUN rebar3 as prod compile

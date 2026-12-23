@@ -8,19 +8,16 @@ on:
       - '**.md'
   pull_request:
     branches: [main]
-    paths-ignore:
-      - 'docs/**'
-      - '**.md'
 
 jobs:
   ci:
-    uses: Taure/erlang-ci/.github/workflows/ci.yml@v2.12.1
+    uses: Taure/erlang-ci/.github/workflows/ci.yml@v2.13.1
     permissions:
       contents: write
       pull-requests: write
     with:
       version-file: '.tool-versions'
-      otp-matrix: '["29.0"]'
+      otp-matrix: '["29.2.1"]'
       enable-ct: true
       enable-ex-doc: true
       enable-hank: true
@@ -28,7 +25,7 @@ jobs:
       audit-provenance: true
       audit-otp: true
       # The OTP the Dockerfile's pinned erlang:29 base ships; move it with that digest.
-      audit-otp-version: '29.2'
+      audit-otp-version: '29.2.1'
       enable-coverage: true
       enable-elp-lint: true
       enable-elp-eqwalize: true
