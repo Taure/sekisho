@@ -14,7 +14,7 @@ on:
 
 jobs:
   ci:
-    uses: Taure/erlang-ci/.github/workflows/ci.yml@v2.5.1
+    uses: Taure/erlang-ci/.github/workflows/ci.yml@v2.11.0
     permissions:
       contents: write
       pull-requests: write
@@ -25,6 +25,7 @@ jobs:
       enable-ex-doc: true
       enable-hank: true
       enable-audit: true
+      audit-provenance: true
       enable-coverage: true
       enable-elp-lint: false
       enable-elp-eqwalize: false
