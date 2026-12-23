@@ -2,6 +2,7 @@
 
 -export([all/0, init_per_suite/1, end_per_suite/1]).
 -export([create_get_resolve_anthropic/1, resolve_openai/1, credential_encrypted_at_rest/1]).
+-export([gcp_credential_not_object/1]).
 -export([swapped_base_url_fails/1, moved_credential_fails/1]).
 -export([create_refuses_unsafe_url/1, create_accepts_safe_url/1, rebind_unsafe_url_refused/1]).
 -export([
@@ -22,6 +23,7 @@ all() ->
     [
         create_get_resolve_anthropic,
         resolve_openai,
+        gcp_credential_not_object,
         credential_encrypted_at_rest,
         swapped_base_url_fails,
         moved_credential_fails,
@@ -72,6 +74,19 @@ resolve_openai(_Config) ->
     {ok, Row} = sekisho_upstreams:get(Id),
     {ok, #{headers := Headers}} = sekisho_upstreams:resolve(Row),
     ?assertEqual(~"Bearer AIzaSecret", proplists:get_value(~"authorization", Headers)).
+
+gcp_credential_not_object(_Config) ->
+    {ok, Id} = sekisho_upstreams:create(#{
+        name => ~"vertex-bad-credential",
+        format => ~"anthropic",
+        base_url => ~"https://europe-west1-aiplatform.googleapis.com",
+        auth_mode => ~"gcp_oauth",
+        credential => ~"[]"
+    }),
+    {ok, Row} = sekisho_upstreams:get(Id),
+    Cache = whereis(sekisho_token_cache),
+    ?assertEqual({error, invalid_credential}, sekisho_upstreams:resolve(Row)),
+    ?assertEqual(Cache, whereis(sekisho_token_cache)).
 
 credential_encrypted_at_rest(_Config) ->
     {ok, Id} = sekisho_upstreams:create(#{

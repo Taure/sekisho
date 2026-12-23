@@ -214,7 +214,7 @@ url_host(Url) when is_binary(Url) ->
     case uri_string:parse(Url) of
         #{userinfo := _} ->
             {error, invalid_base_url};
-        #{scheme := Scheme, host := Host} when Host =/= <<>> ->
+        #{scheme := Scheme, host := Host} when is_binary(Scheme), Host =/= <<>> ->
             case plain_host(Host) of
                 true -> scheme(string:lowercase(Scheme), Host);
                 false -> {error, invalid_base_url}
@@ -267,7 +267,10 @@ headers(~"api_key", ~"anthropic", _Id, Key) ->
 headers(~"api_key", ~"openai", _Id, Key) ->
     {ok, [{~"authorization", <<"Bearer ", Key/binary>>}]};
 headers(~"gcp_oauth", _Format, Id, ServiceAccountJson) ->
-    case sekisho_token_cache:token(Id, json:decode(ServiceAccountJson)) of
-        {ok, Token} -> {ok, [{~"authorization", <<"Bearer ", Token/binary>>}]};
-        {error, _} = Err -> Err
+    case json:decode(ServiceAccountJson) of
+        #{} = ServiceAccount -> bearer(sekisho_token_cache:token(Id, ServiceAccount));
+        _ -> {error, invalid_credential}
     end.
+
+bearer({ok, Token}) -> {ok, [{~"authorization", <<"Bearer ", Token/binary>>}]};
+bearer({error, _} = Err) -> Err.

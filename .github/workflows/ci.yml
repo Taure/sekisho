@@ -14,7 +14,7 @@ on:
 
 jobs:
   ci:
-    uses: Taure/erlang-ci/.github/workflows/ci.yml@v2.11.0
+    uses: Taure/erlang-ci/.github/workflows/ci.yml@v2.12.1
     permissions:
       contents: write
       pull-requests: write
@@ -26,9 +26,13 @@ jobs:
       enable-hank: true
       enable-audit: true
       audit-provenance: true
+      audit-otp: true
+      # The OTP the Dockerfile's pinned erlang:29 base ships; move it with that digest.
+      audit-otp-version: '29.2'
       enable-coverage: true
-      enable-elp-lint: false
-      enable-elp-eqwalize: false
+      enable-elp-lint: true
+      enable-elp-eqwalize: true
+      elp-eqwalize-scope: 'all'
       enable-sbom: true
       enable-sbom-scan: true
       enable-dependency-submission: true

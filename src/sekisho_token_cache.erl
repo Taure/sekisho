@@ -13,7 +13,7 @@ Tokens live only in process state, never logged.
 %% Refresh this many seconds before the token actually expires.
 -define(SKEW, 60).
 
--spec start_link() -> {ok, pid()}.
+-spec start_link() -> gen_server:start_ret().
 start_link() ->
     gen_server:start_link({local, ?MODULE}, ?MODULE, [], []).
 

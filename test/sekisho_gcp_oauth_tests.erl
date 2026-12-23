@@ -34,3 +34,22 @@ assertion_signature_verifies_test() ->
     #'RSAPrivateKey'{modulus = N, publicExponent = E} = Key,
     Pub = #'RSAPublicKey'{modulus = N, publicExponent = E},
     ?assert(public_key:verify(SigningInput, sha256, Sig, Pub)).
+
+grant_test() ->
+    ?assertEqual(
+        {ok, ~"ya29.t", 1000 + 3599},
+        sekisho_gcp_oauth:grant(~"{\"access_token\":\"ya29.t\",\"expires_in\":3599}", 1000)
+    ).
+
+grant_refused_test_() ->
+    Invalid = {error, {token_endpoint, invalid_grant}},
+    [
+        ?_assertEqual(Invalid, sekisho_gcp_oauth:grant(Body, 1000))
+     || Body <- [
+            ~"{\"access_token\":\"ya29.t\"}",
+            ~"{\"access_token\":\"ya29.t\",\"expires_in\":\"3599\"}",
+            ~"{\"access_token\":7,\"expires_in\":3599}",
+            ~"[]",
+            ~"not json"
+        ]
+    ].

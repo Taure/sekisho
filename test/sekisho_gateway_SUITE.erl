@@ -205,7 +205,7 @@ init_per_suite(Config) ->
     Dispatch = cowboy_router:compile([{'_', [{"/[...]", sekisho_stub_upstream, []}]}]),
     {ok, _} = cowboy:start_clear(?STUB, [{port, 0}], #{env => #{dispatch => Dispatch}}),
     [
-        {stub_base, list_to_binary("http://127.0.0.1:" ++ integer_to_list(ranch:get_port(?STUB)))},
+        {stub_base, base(ranch:get_port(?STUB))},
         {table_holder, Holder}
         | Config
     ].
@@ -495,8 +495,8 @@ read_api_lists_keys_without_secrets(Config) ->
     {ok, #{id := KeyId}} = sekisho_keys:issue(~"team-read", UpId, 1000),
     {Code, Resp} = admin_get("/admin/keys?limit=200", ~"admin-secret-for-tests-0123456789"),
     ?assertEqual(200, Code),
-    #{~"data" := Rows} = json:decode(Resp),
-    [Row] = [R || R <- Rows, maps:get(~"id", R) =:= KeyId],
+    #{~"data" := [_ | _] = Rows} = json:decode(Resp),
+    [Row] = [R || #{~"id" := Id} = R <- Rows, Id =:= KeyId],
     ?assertEqual(~"team-read", maps:get(~"team", Row)),
     ?assertEqual(1000, maps:get(~"budget_tokens", Row)),
     %% every column but the secrets, so a new column is a deliberate choice
@@ -524,7 +524,7 @@ read_api_lists_usage_filtered(Config) ->
         ~"admin-secret-for-tests-0123456789"
     ),
     ?assertEqual(200, Code),
-    #{~"data" := [Row | _]} = json:decode(Resp),
+    #{~"data" := [#{} = Row | _]} = json:decode(Resp),
     ?assertEqual(KeyId, maps:get(~"virtual_key_id", Row)),
     ?assertEqual(11, maps:get(~"input_tokens", Row)),
     ?assertEqual(7, maps:get(~"output_tokens", Row)),
@@ -546,7 +546,7 @@ read_api_lists_audit(Config) ->
         "/admin/audit?event=request&team=team-audit", ~"admin-secret-for-tests-0123456789"
     ),
     ?assertEqual(200, Code),
-    #{~"data" := [Row | _]} = json:decode(Resp),
+    #{~"data" := [#{} = Row | _]} = json:decode(Resp),
     ?assertEqual(~"request", maps:get(~"event", Row)),
     ?assertEqual(~"team-audit", maps:get(~"team", Row)).
 
@@ -565,13 +565,14 @@ run_id_recorded(Config) ->
     {200, U} = admin_get(
         "/admin/usage?run_id=run-2026-12-13:a.1", ~"admin-secret-for-tests-0123456789"
     ),
-    #{~"data" := [Row]} = json:decode(U),
+    #{~"data" := [#{} = Row]} = json:decode(U),
     ?assertEqual(KeyId, maps:get(~"virtual_key_id", Row)),
     {200, A} = admin_get(
         "/admin/audit?event=request&team=team-run", ~"admin-secret-for-tests-0123456789"
     ),
-    #{~"data" := Audit} = json:decode(A),
-    Details = [maps:get(~"detail", E) || E <- Audit],
+    #{~"data" := [_ | _] = Audit} = json:decode(A),
+    Details = [D || #{~"detail" := #{} = D} <- Audit],
+    ?assertEqual(length(Audit), length(Details)),
     ?assertEqual(1, length([D || #{~"run_id" := ~"run-2026-12-13:a.1"} = D <- Details])),
     ?assertEqual(1, length([D || D <- Details, not is_map_key(~"run_id", D)])).
 
@@ -777,7 +778,7 @@ spend_limit_run(Config) ->
         ?assertEqual({400, #{~"error" => ~"run id required"}}, {C0, json:decode(B0)}),
         ?assertMatch({200, _}, post("/anthropic/v1/messages", Token, spend_msg(), Run("run-a"))),
         {C1, B1} = post("/anthropic/v1/messages", Token, spend_msg(), Run("run-a")),
-        ?assertEqual({429, ~"run"}, {C1, maps:get(~"limit", json:decode(B1))}),
+        ?assertEqual({429, ~"run"}, {C1, limit(B1)}),
         ?assertMatch({200, _}, post("/anthropic/v1/messages", Token, spend_msg(), Run("run-b"))),
         ?assertMatch(
             [#{detail := #{~"limit" := ~"run", ~"run_id" := ~"run-a"}} | _],
@@ -799,7 +800,7 @@ spend_limit_global(Config) ->
             ?assertMatch({200, _}, post("/anthropic/v1/messages", T1, spend_msg())),
             %% a different key, but the gateway as a whole is out of room
             {Code, Body} = post("/anthropic/v1/messages", T2, spend_msg()),
-            ?assertEqual({429, ~"global"}, {Code, maps:get(~"limit", json:decode(Body))})
+            ?assertEqual({429, ~"global"}, {Code, limit(Body)})
         after
             application:unset_env(sekisho, spend_limit_micros)
         end
@@ -894,7 +895,7 @@ spend_streaming_charged(Config) ->
         ?assertEqual(0, reservations(KeyId)),
         {ok, #{spent_cost_micros := 18_000}} = sekisho_upstreams_get_key(KeyId),
         {Code, _CT2, Body} = post_stream("/anthropic/v1/messages", Token, Msg),
-        ?assertEqual({429, ~"key"}, {Code, maps:get(~"limit", json:decode(Body))})
+        ?assertEqual({429, ~"key"}, {Code, limit(Body)})
     end).
 
 %% A model with a million-token window would hold far more than this limit, but
@@ -914,7 +915,7 @@ spend_hold_sized_by_request(Config) ->
             {429, ~"key"},
             begin
                 {Code, Body} = post("/anthropic/v1/messages", Token, Big),
-                {Code, maps:get(~"limit", json:decode(Body))}
+                {Code, limit(Body)}
             end
         )
     end).
@@ -929,7 +930,7 @@ spend_hold_window_unless_text(Config) ->
         Small = (spend_msg())#{~"model" => ~"wide-claude"},
         Refused = fun(Body) ->
             {Code, Resp} = post("/anthropic/v1/messages", Token, Body),
-            {Code, maps:get(~"limit", json:decode(Resp), none)}
+            {Code, limit(Resp)}
         end,
         Image = #{
             ~"type" => ~"image",
@@ -1077,7 +1078,7 @@ spend_invalid_global_fails_closed(Config) ->
                 application:set_env(sekisho, spend_limit_micros, Bad),
                 try
                     {Code, Body} = post("/anthropic/v1/messages", Token, spend_msg()),
-                    ?assertEqual({429, ~"global"}, {Code, maps:get(~"limit", json:decode(Body))})
+                    ?assertEqual({429, ~"global"}, {Code, limit(Body)})
                 after
                     application:unset_env(sekisho, spend_limit_micros)
                 end
@@ -1502,6 +1503,15 @@ vertex(Name, Config) ->
         auth_mode => ~"gcp_oauth",
         credential => iolist_to_binary(json:encode(Sa))
     }.
+
+base(Port) when is_integer(Port) ->
+    list_to_binary("http://127.0.0.1:" ++ integer_to_list(Port)).
+
+limit(Body) ->
+    case json:decode(Body) of
+        #{~"limit" := Limit} -> Limit;
+        _ -> none
+    end.
 
 decoded({Code, Body}) ->
     {Code, json:decode(Body)}.
@@ -2198,8 +2208,13 @@ post_stream(Path, Token, BodyMap, Extra) ->
     Headers = [{"x-api-key", binary_to_list(Token)} | Extra],
     {ok, {{_, Code, _}, RespHeaders, Resp}} =
         httpc:request(post, {Url, Headers, "application/json", Body}, [], [{body_format, binary}]),
-    CT = list_to_binary(proplists:get_value("content-type", RespHeaders, "")),
-    {Code, CT, Resp}.
+    {Code, content_type(RespHeaders), Resp}.
+
+content_type(Headers) ->
+    case lists:keyfind("content-type", 1, Headers) of
+        {_, Value} when is_list(Value) -> list_to_binary(Value);
+        false -> ~""
+    end.
 
 admin_post(Path, Token, BodyMap) ->
     Url = "http://127.0.0.1:8080" ++ Path,
