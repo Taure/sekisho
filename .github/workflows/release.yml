@@ -6,6 +6,6 @@ on:
 
 jobs:
   release:
-    uses: Taure/erlang-ci/.github/workflows/release.yml@v2.13.3
+    uses: Taure/erlang-ci/.github/workflows/release.yml@v2.14.5
     permissions:
       contents: write
