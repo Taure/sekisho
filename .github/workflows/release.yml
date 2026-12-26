@@ -6,6 +6,27 @@ on:
 
 jobs:
   release:
-    uses: Taure/erlang-ci/.github/workflows/release.yml@v2.14.5
+    uses: Taure/erlang-ci/.github/workflows/release.yml@v2.16.2
     permissions:
       contents: write
+
+  hex-publish:
+    needs: release
+    if: needs.release.outputs.released == 'true'
+    uses: Taure/erlang-ci/.github/workflows/hex-publish.yml@v2.16.2
+    permissions:
+      contents: read
+      id-token: write
+    with:
+      tag: ${{ needs.release.outputs.tag }}
+
+  hex-provenance:
+    needs: [release, hex-publish]
+    if: needs.release.outputs.released == 'true'
+    uses: Taure/erlang-ci/.github/workflows/hex-provenance.yml@v2.16.2
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    with:
+      tag: ${{ needs.release.outputs.tag }}
